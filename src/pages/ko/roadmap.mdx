@@ -10,29 +10,16 @@ description: 12개월 동안 단계별로 공부할 계획
 
 Python·SQL·Airflow·Spark를 기본기로 다지고, Kafka/CDC 실시간 처리, Kubernetes, Iceberg 기반 레이크하우스, dbt, AI 데이터 파이프라인까지 단계적으로 확장합니다. "써봤다"보다 <strong>"운영해봤다"</strong>고 말할 수 있도록 장애 대응, 재처리 전략, 데이터 유실 방지, 비용 최적화, 기술 선택의 트레이드오프를 함께 정리합니다.
 
-## 학습 일정 (약 12개월)
+## 학습 일정
 
-평일 주 20시간을 기준으로 하면 전체 로드맵은 약 12개월입니다. Python·SQL·Airflow는 이미 실무에서 쓰고 있으므로 1–3단계는 점검 수준으로 줄였습니다.
-
-시간은 두 트랙으로 나눕니다.
-
-- **출퇴근 (하루 2시간, 주 10시간) = 입력**: 책·강의·공식 문서·기술 블로그. 휴대폰으로 볼 수 있는 것만 둡니다.
-- **퇴근 후 (하루 2시간) = 실습**: 주 4일만 계획하고 1일은 밀린 것을 따라잡는 버퍼로 둡니다. 실습은 모두 포트폴리오 프로젝트에 축적합니다.
-
-| 기간 | 단계 | 출퇴근 (이론) | 퇴근 후 (실습) | 완료 기준 |
+| 단계 | 이론 | 실습 | 완료 기준 |
 |---|---|---|---|---|
-| 1–2개월 (8주) | [0단계](/ko/cs-basics/overview) CS + [1](/ko/programming-sql/overview)·[2단계](/ko/db-modeling/overview) 점검 | DDIA 1·2부, 운영체제·네트워크 강의 | 고급 SQL(윈도우·실행 계획), Star 스키마·SCD 실습, 자료구조 문제 주 2회 | 인덱스·트랜잭션·격리 수준을 말로 설명 가능 |
-| 3개월 (4주) | [3단계](/ko/pipeline/overview) Airflow 심화 + dbt | Airflow·dbt 공식 문서, 아키텍처 사례 글 | 포트폴리오 1 (배치 ELT) | 멱등성·backfill·dbt test가 들어간 파이프라인 완성 |
-| 4–6개월 (12주) | [4단계](/ko/distributed-streaming/overview) Spark → Kafka·CDC·Flink | DDIA 3부(스트림), Spark 튜닝·Kafka 내부 구조 자료 | 앞 6주 Spark, 뒤 6주 포트폴리오 2 (실시간 CDC) | Spark UI로 병목 찾기, CDC 지연·정합성 측정 결과 정리 |
-| 7–8개월 (8주) | [5단계](/ko/cloud-dataops/overview) 클라우드·K8s·DataOps | K8s 개념 강의, AWS 데이터 서비스 문서 | 포트폴리오 3 (K8s 배포·Terraform·CI/CD·Grafana) | 로컬이 아닌 클러스터에서 파이프라인 운영 |
-| 9–10개월 (8주) | [6단계](/ko/lakehouse-governance/overview) 레이크하우스·품질·거버넌스 | Iceberg 스펙·기업 전환 사례 | 포트폴리오 2에 컴팩션·카탈로그·품질 검사·리니지 추가 | 테이블 포맷 선택 이유를 비용·성능으로 설명 가능 |
-| 11–12개월 (8주) | [7단계](/ko/ai-data/overview) AI 데이터 파이프라인 | RAG·벡터 DB·MLOps 자료 | 포트폴리오 4 (RAG 데이터 파이프라인) + 전체 회고·이력서 정리 | 프로젝트 4개를 "문제–선택–결과" 형식으로 정리 |
-
-### 운영 규칙
-
-- 분기마다 마지막 1주는 새 주제 없이 밀린 것·정리·휴식에 씁니다. 위 기간에 포함되어 있습니다.
-- 주말에 3–4시간을 더 쓸 수 있다면 전체 기간이 약 9–10개월로 줄어듭니다.
-- 회사 업무와 겹치는 단계는 실무 사례를 그 단계의 포트폴리오로 대체하고 남는 주는 다음 단계로 넘깁니다.
+| [0단계](/ko/cs-basics/overview) CS + [1](/ko/programming-sql/overview)·[2단계](/ko/db-modeling/overview) 점검 | DDIA 1·2부, 운영체제·네트워크 강의 | 고급 SQL(윈도우·실행 계획), Star 스키마·SCD 실습, 자료구조 문제 주 2회 | 인덱스·트랜잭션·격리 수준을 말로 설명 가능 |
+| [3단계](/ko/pipeline/overview) Airflow 심화 + dbt | Airflow·dbt 공식 문서, 아키텍처 사례 글 | 포트폴리오 1 (배치 ELT) | 멱등성·backfill·dbt test가 들어간 파이프라인 완성 |
+| [4단계](/ko/distributed-streaming/overview) Spark → Kafka·CDC·Flink | DDIA 3부(스트림), Spark 튜닝·Kafka 내부 구조 자료 | 앞 6주 Spark, 뒤 6주 포트폴리오 2 (실시간 CDC) | Spark UI로 병목 찾기, CDC 지연·정합성 측정 결과 정리 |
+| [5단계](/ko/cloud-dataops/overview) 클라우드·K8s·DataOps | K8s 개념 강의, AWS 데이터 서비스 문서 | 포트폴리오 3 (K8s 배포·Terraform·CI/CD·Grafana) | 로컬이 아닌 클러스터에서 파이프라인 운영 |
+| [6단계](/ko/lakehouse-governance/overview) 레이크하우스·품질·거버넌스 | Iceberg 스펙·기업 전환 사례 | 포트폴리오 2에 컴팩션·카탈로그·품질 검사·리니지 추가 | 테이블 포맷 선택 이유를 비용·성능으로 설명 가능 |
+| [7단계](/ko/ai-data/overview) AI 데이터 파이프라인 | RAG·벡터 DB·MLOps 자료 | 포트폴리오 4 (RAG 데이터 파이프라인) + 전체 회고·이력서 정리 | 프로젝트 4개를 "문제–선택–결과" 형식으로 정리 |
 
 ## 단계별 체크리스트
 
