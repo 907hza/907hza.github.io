@@ -14,20 +14,28 @@ npm run build    # 배포 전 빌드 확인
 
 ## 글 추가하는 법
 
-1. `src/pages/ko/` 아래에 `.mdx` 파일을 만든다 (예: `src/pages/ko/spring/spring-mvc.mdx`)
+`src/pages/ko/` 아래에 `.mdx` 파일만 만들면 사이드바에 자동으로 나타난다.
 
-   ```mdx
-   ---
-   layout: '@/layouts/Markdown.astro'
-   title: Spring MVC 정리
-   description: 요청이 처리되는 흐름
-   ---
+- `src/pages/ko/글.mdx` → 사이드바 맨 위
+- `src/pages/ko/<단계 폴더>/글.mdx` → 그 단계 섹션 안
 
-   ## 본문 제목
+```mdx
+---
+layout: '@/layouts/Markdown.astro'
+title: Airflow backfill 정리
+description: catchup과 backfill의 차이
+order: 1            # (선택) 섹션 안 순서, 작을수록 위. 없으면 맨 뒤 가나다순
+sidebarLabel: ...   # (선택) 사이드바에 보일 제목. 없으면 title
+draft: true         # (선택) 사이드바에서 숨기기
+---
 
-   내용...
-   ```
+## 본문 제목
 
-2. `src/i18n/sidebar.ts`에 같은 경로로 사이드바 항목을 추가한다 (파일 안 주석 참고)
+![사진 설명](/images/airflow-backfill.png)
+```
+
+사진은 `public/images/`에 넣고 `/images/파일명`으로 쓴다.
+
+새 섹션(폴더)을 만들 때는 그 폴더에 `overview.mdx`를 두고 frontmatter에 `sectionName`(섹션 제목), `sectionOrder`(섹션 순서)를 적는다.
 
 로드맵 단계별 폴더: `cs-basics`(0) · `programming-sql`(1) · `db-modeling`(2) · `pipeline`(3) · `distributed-streaming`(4) · `cloud-dataops`(5) · `lakehouse-governance`(6) · `ai-data`(7)

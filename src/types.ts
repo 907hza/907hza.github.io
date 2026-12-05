@@ -6,6 +6,11 @@ type TitleDesc = {
 export type Frontmatter = {
   layout: string
   file: string
+  sidebarLabel?: string
+  order?: number
+  draft?: boolean
+  sectionName?: string
+  sectionOrder?: number
 } & TitleDesc
 
 export type MarkdownRecord = {

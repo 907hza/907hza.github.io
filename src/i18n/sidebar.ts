@@ -1,70 +1,111 @@
 import { type LanguageKeys } from '@/i18n/ui'
+import type { Section } from '@/types'
 
-// 사이드바 구조
-// - 키 이름 = src/pages/ko/ 아래의 파일(폴더) 이름 (kebab-case)
-// - 값 = 사이드바에 보이는 제목
-// - 섹션(접히는 메뉴)은 { sectionName, sectionItems } 형태
+// 사이드바는 src/pages/<언어>/ 폴더를 읽어서 자동으로 만들어진다.
 //
-// 예) 3단계에 'airflow-backfill' 글을 추가하려면
-//   1. 파일: src/pages/ko/pipeline/airflow-backfill.mdx
-//   2. 아래 타입의 pipeline.sectionItems 에  'airflow-backfill': string  추가
-//   3. 아래 값의 pipeline.sectionItems 에    'airflow-backfill': 'Airflow backfill 정리'  추가
+// - src/pages/ko/글.mdx           → 사이드바 맨 위에 링크로 표시
+// - src/pages/ko/폴더/글.mdx      → "폴더" 섹션(접히는 메뉴) 안에 표시
+//
+// 글의 frontmatter에서 아래 값을 선택적으로 쓸 수 있다.
+//   sidebarLabel: 사이드바에 보일 제목 (없으면 title)
+//   order:        같은 그룹 안에서의 순서, 작을수록 위 (없으면 맨 뒤, 제목 가나다순)
+//   draft: true   사이드바에서 숨김
+//
+// 섹션 이름과 순서는 그 폴더의 overview.mdx frontmatter에서 가져온다.
+//   sectionName:  섹션 제목 (없으면 폴더 이름)
+//   sectionOrder: 섹션 순서 (없으면 맨 뒤)
 
-type StageSection<Items extends string> = {
-  sectionName: string
-  sectionItems: { [K in Items]: string }
+type PageFrontmatter = {
+  title?: string
+  sidebarLabel?: string
+  order?: number
+  draft?: boolean
+  sectionName?: string
+  sectionOrder?: number
 }
 
-type SidebarSchema = {
-  [Lang in LanguageKeys]: {
-    introduction: string
-    roadmap: string
-    'cs-basics': StageSection<'overview'>
-    'programming-sql': StageSection<'overview'>
-    'db-modeling': StageSection<'overview'>
-    pipeline: StageSection<'overview'>
-    'distributed-streaming': StageSection<'overview'>
-    'cloud-dataops': StageSection<'overview'>
-    'lakehouse-governance': StageSection<'overview'>
-    'ai-data': StageSection<'overview'>
+type PageModule = { frontmatter: PageFrontmatter }
+
+export type Sidebar = { [key: string]: string | Section }
+
+const PAGE_MODULES = {
+  ko: import.meta.glob<PageModule>('/src/pages/ko/**/*.{md,mdx}'),
+} satisfies Record<LanguageKeys, unknown>
+
+type Entry = { key: string; label: string; order: number }
+
+const byOrderThenLabel = (a: Entry, b: Entry) =>
+  a.order - b.order || a.label.localeCompare(b.label, 'ko')
+
+const DEFAULT_ORDER = Number.MAX_SAFE_INTEGER
+
+export async function getSidebar(lang: LanguageKeys): Promise<Sidebar> {
+  const modules = PAGE_MODULES[lang]
+  const prefix = `/src/pages/${lang}/`
+
+  const topLevel: Entry[] = []
+  const sections = new Map<
+    string,
+    { name: string; order: number; items: Entry[] }
+  >()
+
+  for (const [path, load] of Object.entries(modules)) {
+    const { frontmatter: fm } = await load()
+    if (fm.draft) continue
+
+    const parts = path
+      .slice(prefix.length)
+      .replace(/\.mdx?$/, '')
+      .split('/')
+
+    const entry: Entry = {
+      key: parts[parts.length - 1],
+      label: fm.sidebarLabel ?? fm.title ?? parts[parts.length - 1],
+      order: fm.order ?? DEFAULT_ORDER,
+    }
+
+    if (parts.length === 1) {
+      topLevel.push(entry)
+      continue
+    }
+
+    // 폴더 한 단계까지만 지원 (src/pages/ko/폴더/글.mdx)
+    if (parts.length > 2) continue
+
+    const folder = parts[0]
+    const section = sections.get(folder) ?? {
+      name: folder,
+      order: DEFAULT_ORDER,
+      items: [],
+    }
+    if (entry.key === 'overview') {
+      section.name = fm.sectionName ?? section.name
+      section.order = fm.sectionOrder ?? section.order
+    }
+    section.items.push(entry)
+    sections.set(folder, section)
   }
-}
 
-export const SIDEBAR: SidebarSchema = {
-  ko: {
-    introduction: '블로그 소개',
-    roadmap: '데이터 엔지니어 로드맵 (2026)',
-    'cs-basics': {
-      sectionName: '0. CS 기초',
-      sectionItems: { overview: '개요 · 체크리스트' },
-    },
-    'programming-sql': {
-      sectionName: '1. 프로그래밍 · SQL · Linux · Git',
-      sectionItems: { overview: '개요 · 체크리스트' },
-    },
-    'db-modeling': {
-      sectionName: '2. DB와 데이터 모델링',
-      sectionItems: { overview: '개요 · 체크리스트' },
-    },
-    pipeline: {
-      sectionName: '3. 파이프라인 · 오케스트레이션',
-      sectionItems: { overview: '개요 · 체크리스트' },
-    },
-    'distributed-streaming': {
-      sectionName: '4. 분산처리 · 스트리밍',
-      sectionItems: { overview: '개요 · 체크리스트' },
-    },
-    'cloud-dataops': {
-      sectionName: '5. 클라우드 · 컨테이너 · DataOps',
-      sectionItems: { overview: '개요 · 체크리스트' },
-    },
-    'lakehouse-governance': {
-      sectionName: '6. 레이크하우스 · 품질 · 거버넌스',
-      sectionItems: { overview: '개요 · 체크리스트' },
-    },
-    'ai-data': {
-      sectionName: '7. AI 데이터 엔지니어링',
-      sectionItems: { overview: '개요 · 체크리스트' },
-    },
-  },
+  const sidebar: Sidebar = {}
+
+  for (const page of topLevel.sort(byOrderThenLabel)) {
+    sidebar[page.key] = page.label
+  }
+
+  const sortedSections = [...sections.entries()].sort(
+    ([aKey, a], [bKey, b]) =>
+      a.order - b.order || aKey.localeCompare(bKey),
+  )
+  for (const [folder, section] of sortedSections) {
+    sidebar[folder] = {
+      sectionName: section.name,
+      sectionItems: Object.fromEntries(
+        section.items
+          .sort(byOrderThenLabel)
+          .map((item) => [item.key, item.label]),
+      ),
+    }
+  }
+
+  return sidebar
 }
