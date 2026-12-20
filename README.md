@@ -18,6 +18,7 @@ npm run build    # 배포 전 빌드 확인
 
 - `src/pages/ko/글.mdx` → 사이드바 맨 위
 - `src/pages/ko/<단계 폴더>/글.mdx` → 그 단계 섹션 안
+- `src/pages/ko/<섹션 폴더>/<하위 폴더>/글.mdx` → 그 섹션 안의 하위 메뉴 안
 
 ```mdx
 ---
@@ -38,4 +39,6 @@ draft: true         # (선택) 사이드바에서 숨기기
 
 새 섹션(폴더)을 만들 때는 그 폴더에 `overview.mdx`를 두고 frontmatter에 `sectionName`(섹션 제목), `sectionOrder`(섹션 순서)를 적는다.
 
-로드맵 단계별 폴더: `cs-basics`(0) · `programming-sql`(1) · `db-modeling`(2) · `pipeline`(3) · `distributed-streaming`(4) · `cloud-dataops`(5) · `lakehouse-governance`(6) · `ai-data`(7)
+하위 메뉴(하위 폴더)도 같은 방식으로, 그 폴더의 `overview.mdx` frontmatter에 `subsectionName`(메뉴 제목), `subsectionOrder`(섹션 안 순서)를 적는다.
+
+로드맵 단계별 폴더: `cs-basics`(0) · `programming-sql`(1) · `db-modeling`(2) · `pipeline`(3) · `distributed-streaming`(4) · `cloud-dataops`(5) · `lakehouse-governance`(6) · `ai-data`(7) · `work`(8, 업무 관련: `semiconductor` 반도체)

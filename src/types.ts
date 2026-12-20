@@ -11,6 +11,8 @@ export type Frontmatter = {
   draft?: boolean
   sectionName?: string
   sectionOrder?: number
+  subsectionName?: string
+  subsectionOrder?: number
 } & TitleDesc
 
 export type MarkdownRecord = {
