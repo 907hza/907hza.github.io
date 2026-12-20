@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 260" role="img" aria-label="스펙 밴드 29.75에서 30.25 사이에 PM1, PM2, PM3, PM5, PM6의 중앙값이 들어오고 PM4만 30.42로 밴드 밖이라 Mismatch 판정을 받는다."><style>
+svg{color:#5b6577;font-family:"Apple SD Gothic Neo","Malgun Gothic","Noto Sans KR",system-ui,sans-serif}
+text{fill:#1a2130;font-size:12px}
+.m{fill:#5b6577} .b{font-weight:700} .mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}
+.acc-t{fill:#2b59c3} .warn-t{fill:#c2700f}
+.box{fill:#ffffff;stroke:#c8cfdb;stroke-width:1.2}
+.box-acc{fill:rgba(43,89,195,.12);stroke:#2b59c3;stroke-width:1.5}
+.ln{stroke:#5b6577;stroke-width:1.2;fill:none} .fg-ln{stroke:#1a2130;stroke-width:1.4;fill:none}
+.acc-ln{stroke:#2b59c3;stroke-width:2;fill:none} .warn-ln{stroke:#c2700f;stroke-width:2;fill:none}
+.dash{stroke-dasharray:4 4} .soft{fill:rgba(43,89,195,.12)} .warn-soft{fill:rgba(194,112,15,.14)}
+.dot{fill:#1a2130;opacity:.7} .warn-dot{fill:#c2700f} .acc-dot{fill:#2b59c3} .muted-fill{fill:#5b6577}
+</style><rect x="0" y="0" width="760" height="260" fill="#ffffff"/>
+      <rect x="245" y="34" width="178" height="186" class="soft"/>
+      <line x1="245" y1="34" x2="245" y2="220" class="acc-ln" style="stroke-width:1.2"/>
+      <line x1="423" y1="34" x2="423" y2="220" class="acc-ln" style="stroke-width:1.2"/>
+      <line x1="334" y1="34" x2="334" y2="220" class="acc-ln dash" style="stroke-width:1.4"/>
+      <text x="245" y="24" text-anchor="middle" class="mono acc-t">LSL 29.75</text>
+      <text x="334" y="24" text-anchor="middle" class="mono acc-t">기준 30.00</text>
+      <text x="423" y="24" text-anchor="middle" class="mono acc-t">USL 30.25</text>
+
+      <text x="60" y="54" class="b">PM1</text><line x1="298" y1="50" x2="334" y2="50" class="fg-ln" style="stroke-width:4;opacity:.35"/><circle cx="316" cy="50" r="5" class="dot" style="opacity:1"/><text x="680" y="54" class="b acc-t">Match</text>
+      <text x="60" y="84" class="b">PM2</text><line x1="323" y1="80" x2="359" y2="80" class="fg-ln" style="stroke-width:4;opacity:.35"/><circle cx="341" cy="80" r="5" class="dot" style="opacity:1"/><text x="680" y="84" class="b acc-t">Match</text>
+      <text x="60" y="114" class="b">PM3</text><line x1="352" y1="110" x2="388" y2="110" class="fg-ln" style="stroke-width:4;opacity:.35"/><circle cx="370" cy="110" r="5" class="dot" style="opacity:1"/><text x="680" y="114" class="b acc-t">Match</text>
+      <rect x="40" y="128" width="700" height="24" rx="3" class="warn-soft"/>
+      <text x="60" y="144" class="b warn-t">PM4</text><line x1="466" y1="140" x2="502" y2="140" class="warn-ln" style="stroke-width:4;opacity:.5"/><circle cx="484" cy="140" r="5" class="warn-dot"/><text x="680" y="144" class="b warn-t">Mismatch</text>
+      <text x="512" y="144" class="mono warn-t">30.42</text>
+      <text x="60" y="174" class="b">PM5</text><line x1="273" y1="170" x2="309" y2="170" class="fg-ln" style="stroke-width:4;opacity:.35"/><circle cx="291" cy="170" r="5" class="dot" style="opacity:1"/><text x="680" y="174" class="b acc-t">Match</text>
+      <text x="60" y="204" class="b">PM6</text><line x1="334" y1="200" x2="370" y2="200" class="fg-ln" style="stroke-width:4;opacity:.35"/><circle cx="352" cy="200" r="5" class="dot" style="opacity:1"/><text x="680" y="204" class="b acc-t">Match</text>
+
+      <line x1="120" y1="228" x2="620" y2="228" class="ln"/>
+      <line x1="155" y1="228" x2="155" y2="233" class="ln"/><text x="155" y="248" text-anchor="middle" class="mono m">29.5</text>
+      <line x1="334" y1="228" x2="334" y2="233" class="ln"/><text x="334" y="248" text-anchor="middle" class="mono m">30.0</text>
+      <line x1="512" y1="228" x2="512" y2="233" class="ln"/><text x="512" y="248" text-anchor="middle" class="mono m">30.5</text>
+    </svg>

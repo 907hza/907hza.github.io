@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 120" role="img" aria-label="FDC Summary, 이상치 제거, 분위수 요약, 스펙 산출, 매칭 판정, 매칭레이트 순으로 계산이 진행된다."><style>
+svg{color:#5b6577;font-family:"Apple SD Gothic Neo","Malgun Gothic","Noto Sans KR",system-ui,sans-serif}
+text{fill:#1a2130;font-size:12px}
+.m{fill:#5b6577} .b{font-weight:700} .mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}
+.acc-t{fill:#2b59c3} .warn-t{fill:#c2700f}
+.box{fill:#ffffff;stroke:#c8cfdb;stroke-width:1.2}
+.box-acc{fill:rgba(43,89,195,.12);stroke:#2b59c3;stroke-width:1.5}
+.ln{stroke:#5b6577;stroke-width:1.2;fill:none} .fg-ln{stroke:#1a2130;stroke-width:1.4;fill:none}
+.acc-ln{stroke:#2b59c3;stroke-width:2;fill:none} .warn-ln{stroke:#c2700f;stroke-width:2;fill:none}
+.dash{stroke-dasharray:4 4} .soft{fill:rgba(43,89,195,.12)} .warn-soft{fill:rgba(194,112,15,.14)}
+.dot{fill:#1a2130;opacity:.7} .warn-dot{fill:#c2700f} .acc-dot{fill:#2b59c3} .muted-fill{fill:#5b6577}
+</style><rect x="0" y="0" width="780" height="120" fill="#ffffff"/>
+      <defs><marker id="ar5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+      <rect x="10" y="26" width="110" height="44" rx="5" class="box"/><text x="65" y="53" text-anchor="middle" class="b">FDC Summary</text>
+      <text x="65" y="96" text-anchor="middle" class="m">챔버별 값 모음</text>
+      <line x1="120" y1="48" x2="138" y2="48" class="ln" marker-end="url(#ar5)"/>
+      <rect x="140" y="26" width="110" height="44" rx="5" class="box"/><text x="195" y="53" text-anchor="middle" class="b">이상치 제거</text>
+      <text x="195" y="96" text-anchor="middle" class="m">IQR · 분위수 컷</text>
+      <line x1="250" y1="48" x2="268" y2="48" class="ln" marker-end="url(#ar5)"/>
+      <rect x="270" y="26" width="110" height="44" rx="5" class="box"/><text x="325" y="53" text-anchor="middle" class="b">분위수 요약</text>
+      <text x="325" y="96" text-anchor="middle" class="mono m">P25 · P50 · P75</text>
+      <line x1="380" y1="48" x2="398" y2="48" class="ln" marker-end="url(#ar5)"/>
+      <rect x="400" y="26" width="110" height="44" rx="5" class="box-acc"/><text x="455" y="53" text-anchor="middle" class="b acc-t">스펙 산출</text>
+      <text x="455" y="96" text-anchor="middle" class="m">기준 ± 허용폭</text>
+      <line x1="510" y1="48" x2="528" y2="48" class="ln" marker-end="url(#ar5)"/>
+      <rect x="530" y="26" width="110" height="44" rx="5" class="box"/><text x="585" y="53" text-anchor="middle" class="b">매칭 판정</text>
+      <text x="585" y="96" text-anchor="middle" class="m">챔버·파라미터별 O/X</text>
+      <line x1="640" y1="48" x2="658" y2="48" class="ln" marker-end="url(#ar5)"/>
+      <rect x="660" y="26" width="110" height="44" rx="5" class="box"/><text x="715" y="53" text-anchor="middle" class="b">매칭레이트</text>
+      <text x="715" y="96" text-anchor="middle" class="m">O 비율 (%)</text>
+    </svg>

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 240" role="img" aria-label="Chamber Pressure 분포. PM1, PM2, PM3은 30 mTorr 근처에서 겹치고 PM4만 31 mTorr로 치우쳐 있다."><style>
+svg{color:#5b6577;font-family:"Apple SD Gothic Neo","Malgun Gothic","Noto Sans KR",system-ui,sans-serif}
+text{fill:#1a2130;font-size:12px}
+.m{fill:#5b6577} .b{font-weight:700} .mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}
+.acc-t{fill:#2b59c3} .warn-t{fill:#c2700f}
+.box{fill:#ffffff;stroke:#c8cfdb;stroke-width:1.2}
+.box-acc{fill:rgba(43,89,195,.12);stroke:#2b59c3;stroke-width:1.5}
+.ln{stroke:#5b6577;stroke-width:1.2;fill:none} .fg-ln{stroke:#1a2130;stroke-width:1.4;fill:none}
+.acc-ln{stroke:#2b59c3;stroke-width:2;fill:none} .warn-ln{stroke:#c2700f;stroke-width:2;fill:none}
+.dash{stroke-dasharray:4 4} .soft{fill:rgba(43,89,195,.12)} .warn-soft{fill:rgba(194,112,15,.14)}
+.dot{fill:#1a2130;opacity:.7} .warn-dot{fill:#c2700f} .acc-dot{fill:#2b59c3} .muted-fill{fill:#5b6577}
+</style><rect x="0" y="0" width="760" height="240" fill="#ffffff"/>
+      <line x1="60" y1="200" x2="700" y2="200" class="ln"/>
+      <path d="M274,200 C319,200 334,60 364,60 C394,60 409,200 454,200" class="fg-ln" style="opacity:.55"/>
+      <path d="M290,200 C335,200 350,60 380,60 C410,60 425,200 470,200" class="fg-ln" style="opacity:.55"/>
+      <path d="M306,200 C351,200 366,60 396,60 C426,60 441,200 486,200" class="fg-ln" style="opacity:.55"/>
+      <path d="M450,200 C495,200 510,60 540,60 C570,60 585,200 630,200" class="warn-ln"/>
+      <text x="380" y="46" text-anchor="middle" class="b">PM1 · PM2 · PM3</text>
+      <text x="540" y="46" text-anchor="middle" class="b warn-t">PM4 (치우침)</text>
+      <line x1="60" y1="200" x2="60" y2="205" class="ln"/><text x="60" y="220" text-anchor="middle" class="mono m">28.0</text>
+      <line x1="220" y1="200" x2="220" y2="205" class="ln"/><text x="220" y="220" text-anchor="middle" class="mono m">29.0</text>
+      <line x1="380" y1="200" x2="380" y2="205" class="ln"/><text x="380" y="220" text-anchor="middle" class="mono m">30.0</text>
+      <line x1="540" y1="200" x2="540" y2="205" class="ln"/><text x="540" y="220" text-anchor="middle" class="mono m">31.0</text>
+      <line x1="700" y1="200" x2="700" y2="205" class="ln"/><text x="700" y="220" text-anchor="middle" class="mono m">32.0</text>
+      <text x="700" y="236" text-anchor="end" class="m">Chamber Pressure (mTorr), Step 2 Mean</text>
+    </svg>

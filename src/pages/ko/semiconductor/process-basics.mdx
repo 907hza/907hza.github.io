@@ -1,0 +1,108 @@
+---
+layout: '@/layouts/Markdown.astro'
+title: 반도체 공정과 FDC 데이터
+description: 웨이퍼가 공정 Step을 거치며 장비 센서 데이터가 만들어지는 과정
+order: 1
+---
+
+## 웨이퍼에서 제품까지: 공정 Step의 연속
+
+- **웨이퍼**는 실리콘을 원기둥(잉곳)으로 키운 뒤 얇게 자른 원판이다. 지름은 보통 300mm.
+- 공정 Step은 웨이퍼를 만드는 과정이 아니라, **웨이퍼 표면 위에 회로를 층층이 쌓고 깎는** 과정이다.
+- 회로가 완성되면 웨이퍼 한 장을 수백 개의 칩(die)으로 잘라 패키징한다.
+- 웨이퍼 한 장이 칩이 되기까지 **수백~천여 개의 공정 Step**을 거친다.
+
+| 공정 | 하는 일 |
+|---|---|
+| 포토(Photo) | 감광액 도포 → 패턴 노광 → 현상 |
+| 식각(Etch) | 필요 없는 부분 깎아내기 |
+| 증착(CVD / PVD / ALD) | 막 쌓기 |
+| CMP | 평탄화 |
+| 이온주입(Implant) | 불순물 주입 |
+| 확산·열처리(Diffusion) | 가열해서 막 성장·활성화 |
+| 세정(Clean) | 잔여물 제거 |
+
+**용어**
+
+- **Route(Flow)**: 제품이 거치는 Step의 순서 전체
+- **Step**: 그중 한 단계
+- **Recipe**: 그 Step에서 장비가 따르는 조건표(압력, 파워, 가스, 시간 등). Recipe 안에도 하위 단계(Recipe Step)가 있다.
+
+![웨이퍼가 증착, 포토, 식각, 세정, 이온주입, CMP를 반복해 칩이 된다](/images/semiconductor/route.svg)
+
+TTTM이 비교하는 단위는 이 중 **Step 하나**다. 이후 예시는 모두 식각 Step(ETCH_120, RCP_A) 기준이다.
+
+## 장비 구조: Tool → Chamber
+
+- 장비(Tool, EQP)는 팹(공장)에 있는 대형 공정 기계다. 한 대가 방 하나 크기인 경우도 있다.
+- 장비 한 대에 실제 공정이 일어나는 **챔버(PM)가 여러 개** 붙어 있다.
+- 생산량 때문에 **같은 Step과 같은 Recipe를 여러 Tool의 챔버가 나눠서** 처리한다.
+- 그래서 어느 챔버에서 처리하든 같은 결과가 나와야 하고, 이게 TTTM이 필요한 이유다.
+- 장비끼리뿐 아니라 같은 장비 안의 챔버끼리도 비교한다(C2C, Chamber to Chamber).
+
+![Lot의 웨이퍼가 Tool A와 Tool B의 챔버 6개로 나뉘어 들어가고, 6개 챔버가 하나의 비교 그룹이 된다](/images/semiconductor/tool-chamber.svg)
+
+Tool이 달라도 Step과 Recipe가 같으면 한 그룹으로 묶어 비교한다. 챔버는 Tool 이름과 묶어서 식별한다(EQP_01-PM1 등).
+
+## 데이터의 기본 단위
+
+| 단위 | 설명 |
+|---|---|
+| Lot | 웨이퍼 묶음 (보통 25장, FOUP에 담겨 이동) |
+| Wafer | 개별 웨이퍼, 분석의 기본 샘플 |
+| Context 정보 | Lot ID, Wafer ID, Tool, Chamber, Step, Recipe, Recipe Step, 시간 |
+| Parameter | 센서 항목 (압력, RF 파워 등) |
+| Trace | 공정 중 센서값의 시계열 (예: 0.1초 간격) |
+| Summary(통계값) | Trace를 요약한 값: Mean, Max, Min, Std, Range, Slope 등 |
+
+> **Wafer × Recipe Step × Parameter × 통계값 → 숫자 1개**
+>
+> TTTM은 이 숫자들이 챔버별로 어떻게 분포하는지를 비교한다.
+
+## FDC 데이터란
+
+- **FDC (Fault Detection & Classification)**: 장비가 공정을 수행하는 동안 센서로 수집한 데이터를 감시하고 분류하는 체계
+  - 수집 대상: 챔버 압력, RF 파워(Forward/Reflected), 가스 유량(MFC), 온도, 척 상태(He 압력, ESC 전압) 등
+- 원래 목적은 **이상 웨이퍼와 이상 장비를 실시간으로 잡아내는 것**이다. 스펙을 벗어나면 알람을 띄우거나 인터락을 건다.
+- TTTM은 이 데이터를 **챔버 간 비교**라는 다른 관점으로 다시 활용한다.
+
+### FDC 데이터가 만들어지는 과정
+
+챔버가 Recipe를 수행하는 동안 센서는 값을 짧은 간격으로 기록한다(Trace). Recipe Step별로 Trace를 잘라 평균, 표준편차, 최대, 최소 같은 Summary 값으로 줄인다.
+
+![RF 파워 Trace가 Recipe Step 1, 2, 3으로 나뉘고, Step 2 구간이 Mean 498.2W 같은 Summary 값으로 요약된다](/images/semiconductor/fdc-trace.svg)
+
+Trace 하나가 Recipe Step × 통계값 개수만큼의 숫자로 줄어든다. 센서가 수십 개라면 웨이퍼 한 장에서 수백 개의 Summary 값이 나온다. 쌓인 값은 아래 같은 표가 된다.
+
+| Lot | Wafer | Tool | Chamber | Recipe Step | Parameter | Stat | 값 |
+|---|---|---|---|---|---|---|---|
+| L2412A | 07 | EQP_01 | PM2 | 2 | RF_Power_Fwd | Mean | 498.2 |
+| L2412A | 07 | EQP_01 | PM2 | 2 | Chamber_Pressure | Mean | 30.02 |
+| L2412A | 08 | EQP_01 | PM3 | 2 | RF_Power_Fwd | Mean | 499.0 |
+| L2412A | 08 | EQP_01 | PM3 | 2 | Chamber_Pressure | Mean | 30.10 |
+| L2412B | 01 | EQP_02 | PM1 | 2 | Chamber_Pressure | Mean | 30.42 |
+
+## 공정 편차는 왜 생기는가
+
+같은 Recipe를 넣어도 챔버마다 하드웨어 상태가 조금씩 다르다.
+
+![식각 챔버 단면. 가스 MFC, 챔버 내벽, 포커스링, RF, 압력 게이지, 척이 각각 챔버 간 편차의 원인이 된다](/images/semiconductor/chamber-deviation.svg)
+
+| 부위 / 요인 | 편차 원인 |
+|---|---|
+| 가스 유량 (MFC) | 교정 offset, 응답 속도 차이 |
+| 챔버 내벽 | 폴리머 누적, 시즈닝 상태 |
+| 포커스링 등 소모품 | 마모 (RF hour에 따라 특성 변화) |
+| RF 파워 | 매칭 네트워크, 부품 차이 |
+| 압력 게이지 | 센서 교정 차이 |
+| 척 (He · ESC) | 냉각, 흡착 상태 차이 |
+| PM 이력 | PM 직후와 장기 사용 후 상태가 다름 (drift) |
+| 하드웨어 | 부품 lot, 장비 세대·모델, 조립 공차 |
+| 환경·유틸리티 | 공급 가스 압력, 냉각수 온도 |
+| 레시피 | 챔버별 미세 offset 조정 |
+
+이런 차이가 쌓이면 같은 파라미터의 분포가 챔버마다 어긋난다.
+
+![Chamber Pressure 분포. PM1, PM2, PM3은 30 mTorr 근처에서 겹치고 PM4만 31 mTorr로 치우쳐 있다](/images/semiconductor/distribution.svg)
+
+TTTM이 찾으려는 것은 PM4처럼 **떨어져 나온 챔버**다. 계산 방법은 [TTTM: 매칭레이트·이상치·스펙 산출](/ko/semiconductor/tttm)에 정리했다.

@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 240" role="img" aria-label="원본 값 중 IQR 경계 밖의 3개 점은 이상치로 제거되고, 남은 값은 Q1, 중앙값, Q3로 요약된다."><style>
+svg{color:#5b6577;font-family:"Apple SD Gothic Neo","Malgun Gothic","Noto Sans KR",system-ui,sans-serif}
+text{fill:#1a2130;font-size:12px}
+.m{fill:#5b6577} .b{font-weight:700} .mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}
+.acc-t{fill:#2b59c3} .warn-t{fill:#c2700f}
+.box{fill:#ffffff;stroke:#c8cfdb;stroke-width:1.2}
+.box-acc{fill:rgba(43,89,195,.12);stroke:#2b59c3;stroke-width:1.5}
+.ln{stroke:#5b6577;stroke-width:1.2;fill:none} .fg-ln{stroke:#1a2130;stroke-width:1.4;fill:none}
+.acc-ln{stroke:#2b59c3;stroke-width:2;fill:none} .warn-ln{stroke:#c2700f;stroke-width:2;fill:none}
+.dash{stroke-dasharray:4 4} .soft{fill:rgba(43,89,195,.12)} .warn-soft{fill:rgba(194,112,15,.14)}
+.dot{fill:#1a2130;opacity:.7} .warn-dot{fill:#c2700f} .acc-dot{fill:#2b59c3} .muted-fill{fill:#5b6577}
+</style><rect x="0" y="0" width="760" height="240" fill="#ffffff"/>
+      <line x1="247" y1="40" x2="247" y2="182" class="warn-ln dash" style="stroke-width:1.4"/>
+      <line x1="513" y1="40" x2="513" y2="182" class="warn-ln dash" style="stroke-width:1.4"/>
+      <text x="247" y="30" text-anchor="middle" class="mono warn-t">Q1 − 1.5·IQR</text>
+      <text x="513" y="30" text-anchor="middle" class="mono warn-t">Q3 + 1.5·IQR</text>
+      <text x="20" y="64" class="m">원본</text>
+      <g>
+        <circle cx="289" cy="60" r="4" class="dot"/><circle cx="310" cy="52" r="4" class="dot"/><circle cx="325" cy="68" r="4" class="dot"/>
+        <circle cx="338" cy="58" r="4" class="dot"/><circle cx="346" cy="50" r="4" class="dot"/><circle cx="352" cy="66" r="4" class="dot"/>
+        <circle cx="358" cy="56" r="4" class="dot"/><circle cx="362" cy="70" r="4" class="dot"/><circle cx="367" cy="50" r="4" class="dot"/>
+        <circle cx="371" cy="62" r="4" class="dot"/><circle cx="375" cy="54" r="4" class="dot"/><circle cx="379" cy="68" r="4" class="dot"/>
+        <circle cx="382" cy="48" r="4" class="dot"/><circle cx="386" cy="60" r="4" class="dot"/><circle cx="390" cy="70" r="4" class="dot"/>
+        <circle cx="394" cy="52" r="4" class="dot"/><circle cx="399" cy="64" r="4" class="dot"/><circle cx="404" cy="56" r="4" class="dot"/>
+        <circle cx="410" cy="68" r="4" class="dot"/><circle cx="418" cy="54" r="4" class="dot"/><circle cx="430" cy="62" r="4" class="dot"/>
+        <circle cx="447" cy="52" r="4" class="dot"/><circle cx="467" cy="64" r="4" class="dot"/>
+      </g>
+      <circle cx="124" cy="60" r="5" class="warn-dot"/><circle cx="636" cy="56" r="5" class="warn-dot"/><circle cx="673" cy="64" r="5" class="warn-dot"/>
+      <text x="124" y="86" text-anchor="middle" class="warn-t">제거</text>
+      <text x="654" y="86" text-anchor="middle" class="warn-t">제거</text>
+
+      <text x="20" y="154" class="m">요약</text>
+      <line x1="289" y1="150" x2="353" y2="150" class="fg-ln"/>
+      <line x1="407" y1="150" x2="467" y2="150" class="fg-ln"/>
+      <line x1="289" y1="140" x2="289" y2="160" class="fg-ln"/>
+      <line x1="467" y1="140" x2="467" y2="160" class="fg-ln"/>
+      <rect x="353" y="132" width="54" height="36" class="box-acc"/>
+      <line x1="380" y1="132" x2="380" y2="168" class="acc-ln" style="stroke-width:2.5"/>
+      <text x="353" y="184" text-anchor="middle" class="mono m">Q1</text>
+      <text x="380" y="184" text-anchor="middle" class="mono acc-t">P50</text>
+      <text x="407" y="184" text-anchor="middle" class="mono m">Q3</text>
+      <text x="289" y="130" text-anchor="middle" class="mono m">min</text>
+      <text x="467" y="130" text-anchor="middle" class="mono m">max</text>
+
+      <line x1="60" y1="205" x2="700" y2="205" class="ln"/>
+      <line x1="113" y1="205" x2="113" y2="210" class="ln"/><text x="113" y="224" text-anchor="middle" class="mono m">29.5</text>
+      <line x1="380" y1="205" x2="380" y2="210" class="ln"/><text x="380" y="224" text-anchor="middle" class="mono m">30.0</text>
+      <line x1="647" y1="205" x2="647" y2="210" class="ln"/><text x="647" y="224" text-anchor="middle" class="mono m">30.5</text>
+    </svg>

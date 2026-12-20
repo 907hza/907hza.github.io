@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 320" role="img" aria-label="식각 챔버 단면. 가스 MFC, 챔버 내벽, 포커스링, RF 발생기, 압력 게이지, 척이 각각 챔버 간 편차의 원인이 된다."><style>
+svg{color:#5b6577;font-family:"Apple SD Gothic Neo","Malgun Gothic","Noto Sans KR",system-ui,sans-serif}
+text{fill:#1a2130;font-size:12px}
+.m{fill:#5b6577} .b{font-weight:700} .mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}
+.acc-t{fill:#2b59c3} .warn-t{fill:#c2700f}
+.box{fill:#ffffff;stroke:#c8cfdb;stroke-width:1.2}
+.box-acc{fill:rgba(43,89,195,.12);stroke:#2b59c3;stroke-width:1.5}
+.ln{stroke:#5b6577;stroke-width:1.2;fill:none} .fg-ln{stroke:#1a2130;stroke-width:1.4;fill:none}
+.acc-ln{stroke:#2b59c3;stroke-width:2;fill:none} .warn-ln{stroke:#c2700f;stroke-width:2;fill:none}
+.dash{stroke-dasharray:4 4} .soft{fill:rgba(43,89,195,.12)} .warn-soft{fill:rgba(194,112,15,.14)}
+.dot{fill:#1a2130;opacity:.7} .warn-dot{fill:#c2700f} .acc-dot{fill:#2b59c3} .muted-fill{fill:#5b6577}
+</style><rect x="0" y="0" width="760" height="320" fill="#ffffff"/>
+      <defs><marker id="ar4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+      <rect x="220" y="40" width="300" height="210" rx="6" class="box" style="stroke: #1a2130"/>
+      <line x1="370" y1="6" x2="370" y2="58" class="ln" marker-end="url(#ar4)"/>
+      <rect x="250" y="60" width="240" height="12" rx="2" class="box"/>
+      <text x="370" y="90" text-anchor="middle" class="m">Showerhead</text>
+      <ellipse cx="370" cy="140" rx="110" ry="36" class="soft"/>
+      <text x="370" y="145" text-anchor="middle" class="acc-t">플라즈마</text>
+      <line x1="230" y1="78" x2="230" y2="242" class="warn-ln" style="stroke-dasharray: 2 4; stroke-width: 3"/>
+      <rect x="300" y="192" width="140" height="8" class="acc-dot"/>
+      <rect x="286" y="190" width="13" height="10" class="muted-fill"/>
+      <rect x="441" y="190" width="13" height="10" class="muted-fill"/>
+      <rect x="285" y="202" width="170" height="30" rx="3" class="box"/>
+      <text x="370" y="222" text-anchor="middle" class="m">Chuck (ESC)</text>
+      <line x1="370" y1="232" x2="370" y2="275" class="fg-ln"/>
+      <rect x="320" y="275" width="100" height="28" rx="4" class="box"/>
+      <text x="370" y="294" text-anchor="middle">RF Gen</text>
+      <line x1="480" y1="250" x2="480" y2="282" class="ln" marker-end="url(#ar4)"/>
+      <text x="480" y="300" text-anchor="middle" class="m">Pump</text>
+      <circle cx="520" cy="122" r="11" class="box" style="stroke: #1a2130"/>
+      <text x="520" y="126" text-anchor="middle" class="b">P</text>
+
+      <line x1="205" y1="30" x2="364" y2="24" class="ln"/>
+      <text x="200" y="26" text-anchor="end" class="b">가스 유량 (MFC)</text>
+      <text x="200" y="43" text-anchor="end" class="m">교정 offset · 응답 차이</text>
+      <line x1="205" y1="136" x2="227" y2="136" class="ln"/>
+      <text x="200" y="132" text-anchor="end" class="b warn-t">챔버 내벽</text>
+      <text x="200" y="149" text-anchor="end" class="m">폴리머 누적 · 시즈닝 상태</text>
+      <line x1="205" y1="206" x2="288" y2="196" class="ln"/>
+      <text x="200" y="202" text-anchor="end" class="b">포커스링</text>
+      <text x="200" y="219" text-anchor="end" class="m">소모 · 마모 (RF hour)</text>
+      <line x1="205" y1="289" x2="318" y2="289" class="ln"/>
+      <text x="200" y="285" text-anchor="end" class="b">RF 파워</text>
+      <text x="200" y="302" text-anchor="end" class="m">매칭 네트워크 · 부품 차이</text>
+
+      <line x1="532" y1="122" x2="548" y2="122" class="ln"/>
+      <text x="553" y="118" class="b">압력 게이지</text>
+      <text x="553" y="135" class="m">센서 교정 차이</text>
+      <line x1="456" y1="214" x2="548" y2="206" class="ln"/>
+      <text x="553" y="202" class="b">척 (He · ESC)</text>
+      <text x="553" y="219" class="m">냉각 · 흡착 상태 차이</text>
+    </svg>

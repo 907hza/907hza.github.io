@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 300" role="img" aria-label="Lot의 웨이퍼가 Tool A와 Tool B의 챔버 6개로 나뉘어 투입되고, 6개 챔버 모두 같은 Recipe를 수행해 하나의 비교 그룹이 된다."><style>
+svg{color:#5b6577;font-family:"Apple SD Gothic Neo","Malgun Gothic","Noto Sans KR",system-ui,sans-serif}
+text{fill:#1a2130;font-size:12px}
+.m{fill:#5b6577} .b{font-weight:700} .mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px}
+.acc-t{fill:#2b59c3} .warn-t{fill:#c2700f}
+.box{fill:#ffffff;stroke:#c8cfdb;stroke-width:1.2}
+.box-acc{fill:rgba(43,89,195,.12);stroke:#2b59c3;stroke-width:1.5}
+.ln{stroke:#5b6577;stroke-width:1.2;fill:none} .fg-ln{stroke:#1a2130;stroke-width:1.4;fill:none}
+.acc-ln{stroke:#2b59c3;stroke-width:2;fill:none} .warn-ln{stroke:#c2700f;stroke-width:2;fill:none}
+.dash{stroke-dasharray:4 4} .soft{fill:rgba(43,89,195,.12)} .warn-soft{fill:rgba(194,112,15,.14)}
+.dot{fill:#1a2130;opacity:.7} .warn-dot{fill:#c2700f} .acc-dot{fill:#2b59c3} .muted-fill{fill:#5b6577}
+</style><rect x="0" y="0" width="760" height="300" fill="#ffffff"/>
+      <defs><marker id="ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+      <rect x="20" y="125" width="110" height="50" rx="5" class="box"/>
+      <text x="75" y="146" text-anchor="middle" class="b">Lot (25장)</text>
+      <text x="75" y="164" text-anchor="middle" class="mono m">ETCH_120</text>
+      <line x1="130" y1="140" x2="216" y2="82" class="ln" marker-end="url(#ar2)"/>
+      <line x1="130" y1="160" x2="216" y2="218" class="ln" marker-end="url(#ar2)"/>
+      <text x="166" y="154" text-anchor="middle" class="m">분배</text>
+
+      <rect x="220" y="20" width="230" height="120" rx="6" class="fg-ln"/>
+      <text x="234" y="44" class="b">Tool A</text><text x="436" y="44" text-anchor="end" class="mono m">EQP_01</text>
+      <rect x="235" y="62" width="60" height="58" rx="4" class="box-acc"/><text x="265" y="86" text-anchor="middle" class="b">PM1</text><text x="265" y="106" text-anchor="middle" class="mono m">RCP_A</text>
+      <rect x="305" y="62" width="60" height="58" rx="4" class="box-acc"/><text x="335" y="86" text-anchor="middle" class="b">PM2</text><text x="335" y="106" text-anchor="middle" class="mono m">RCP_A</text>
+      <rect x="375" y="62" width="60" height="58" rx="4" class="box-acc"/><text x="405" y="86" text-anchor="middle" class="b">PM3</text><text x="405" y="106" text-anchor="middle" class="mono m">RCP_A</text>
+
+      <rect x="220" y="160" width="230" height="120" rx="6" class="fg-ln"/>
+      <text x="234" y="184" class="b">Tool B</text><text x="436" y="184" text-anchor="end" class="mono m">EQP_02</text>
+      <rect x="235" y="202" width="60" height="58" rx="4" class="box-acc"/><text x="265" y="226" text-anchor="middle" class="b">PM1</text><text x="265" y="246" text-anchor="middle" class="mono m">RCP_A</text>
+      <rect x="305" y="202" width="60" height="58" rx="4" class="box-acc"/><text x="335" y="226" text-anchor="middle" class="b">PM2</text><text x="335" y="246" text-anchor="middle" class="mono m">RCP_A</text>
+      <rect x="375" y="202" width="60" height="58" rx="4" class="box-acc"/><text x="405" y="226" text-anchor="middle" class="b">PM3</text><text x="405" y="246" text-anchor="middle" class="mono m">RCP_A</text>
+
+      <path d="M470,30 H482 V270 H470" class="acc-ln"/>
+      <text x="498" y="132" class="b acc-t">비교 그룹 = 챔버 6개</text>
+      <text x="498" y="154" class="m">같은 Step + 같은 Recipe</text>
+      <text x="498" y="174" class="m">어느 챔버를 타도 결과가 같아야 함</text>
+    </svg>
