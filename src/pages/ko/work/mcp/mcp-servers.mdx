@@ -1,0 +1,143 @@
+---
+layout: '@/layouts/Markdown.astro'
+title: MCP 서버 4종 정리
+description: kubernetes-mcp-server, Spark History MCP, mcp-trino, Oracle DB MCP Java Toolkit의 기능과 설정
+sidebarLabel: MCP 서버 4종
+order: 1
+---
+
+인프라와 데이터 업무에 쓸 만한 MCP 서버 네 가지를 정리했다. MCP 자체는 [개요](/ko/work/mcp/overview)에 정리했다.
+
+> `tuannvm/mcp-trino`는 확인 시점(2026-12)에 GitHub에서 404였다. Go 프록시에 남은 v1.5.0(2025-07) 소스와 미러 사이트의 이후 버전 README를 근거로 했다.
+
+## 한눈에 비교
+
+|  | Kubernetes | Spark History | Trino | Oracle |
+|---|---|---|---|---|
+| 용도 | 클러스터 조회·조작 | Spark 잡 성능·장애 분석 | SQL 조회, 스키마 탐색 | SQL, 로그 분석, RAG, 커스텀 툴 |
+| 언어 | Go | Python 3.12+ | Go | Java 17+ |
+| 실행 | npx, uvx, 바이너리 | uvx | 바이너리, Docker | Maven 빌드 후 java -jar |
+| 설정 | TOML | YAML + `SHS_*` 환경변수 | 환경변수 | `-D` 속성 + YAML |
+| 기본 전송 | stdio | streamable-http | stdio | stdio |
+| 쓰기 | **기본 허용** | 조회·분석용 | 기본 차단 | **기본 허용** |
+
+## 1. kubernetes-mcp-server
+
+[containers/kubernetes-mcp-server](https://github.com/containers/kubernetes-mcp-server). `kubectl` 래퍼가 아니라 Kubernetes API를 직접 호출한다. OpenShift와 멀티 클러스터도 지원한다.
+
+**기능 (toolset 단위로 켜고 끔)**
+
+- **core (기본)**: Pod 조회·로그·exec·실행·삭제, 이벤트, 노드 리소스, 모든 리소스의 CRUD와 스케일
+- **config (기본)**: kubeconfig와 context 조회
+- **선택**: helm, tekton, kiali(Istio), kubevirt, netobserv, kcp, observability(Prometheus, Loki, Tempo 등)
+
+**주요 설정**
+
+| 항목 | 의미 |
+|---|---|
+| `read_only`, `disable_destructive` | 읽기 전용 툴만 노출 / 파괴적 툴 숨김 |
+| `toolsets`, `enabled_tools`, `disabled_tools` | 노출할 툴 선택 |
+| `denied_resources` | Secret 등 특정 리소스 차단 |
+| `confirmation_rules` | 위험 작업 전 사용자 확인 |
+| `kubeconfig`, `cluster_auth_mode` | 접속 대상과 인증 방식 |
+| `port`, `require_oauth`, `tls_cert` | HTTP 모드, OAuth, TLS |
+| `telemetry.*` | OpenTelemetry |
+
+```toml
+read_only = true
+toolsets = ["core", "config", "helm"]
+
+[[denied_resources]]
+group = ""
+version = "v1"
+kind = "Secret"
+```
+
+- `read_only`는 보조 장치이고 실제 권한 경계는 RBAC이다. 전용 ServiceAccount를 쓴다.
+- `--read-only` 같은 실행 플래그는 없어졌고 TOML로 설정한다.
+
+## 2. mcp-apache-spark-history-server
+
+[kubeflow/mcp-apache-spark-history-server](https://github.com/kubeflow/mcp-apache-spark-history-server). Spark History Server의 REST API를 툴로 제공한다. MCP 없이 쓰는 CLI `shs`도 있다.
+
+**기능**
+
+- **조회**: 앱, 잡, 스테이지, 태스크, executor, 환경설정, SQL 실행
+- **분석**: `get_job_bottlenecks`, `list_stage_task_failures`
+- **비교**: `compare_job_performance`, `compare_job_environments`, `compare_stages`, `compare_sql_executions`
+- **프롬프트**: `investigate_failure`, `compare_applications`
+- **AWS 전용 툴 2개**: AWS 자격증명과 리전이 있으면 자동으로 켜짐
+
+**주요 설정**
+
+- **서버별** (`servers.<이름>`): `url`, `auth`, `verify_ssl`, `ssl_ca_cert`, `timeout`, `emr_cluster_arn`
+- **MCP** (`mcp`): `transport`, `port`(18888), `address`, `debug`
+- **환경변수**: 구분자는 밑줄 두 개. 예: `SHS_SERVERS__LOCAL__URL`
+
+```bash
+claude mcp add --env SHS_MCP__TRANSPORT=stdio \
+  --env SHS_SERVERS__LOCAL__URL=http://localhost:18080 \
+  --transport stdio spark-history \
+  -- uvx --from mcp-apache-spark-history-server spark-mcp
+```
+
+실행 중인 앱은 드라이버 UI(`:4040`)를 서버로 추가해 볼 수 있다. 스레드 덤프는 이 방식에서만 된다.
+
+## 3. mcp-trino (tuannvm)
+
+**기능**: `execute_query`, `list_catalogs`, `list_schemas`, `list_tables`, `get_table_schema`. 이후 버전에서 `explain_query`, 대화형 CLI, 접속 프로필이 추가됐다.
+
+| 변수 | v1.5.0 기본값 |
+|---|---|
+| `TRINO_HOST` / `TRINO_PORT` / `TRINO_USER` | localhost / 8080 / trino |
+| `TRINO_CATALOG` / `TRINO_SCHEMA` | memory / default |
+| `TRINO_SCHEME` | https |
+| `TRINO_SSL_INSECURE` | **true** |
+| `TRINO_ALLOW_WRITE_QUERIES` | false |
+| `TRINO_QUERY_TIMEOUT` | 30초 |
+| `MCP_TRANSPORT` / `MCP_PORT` | stdio / 8080 |
+
+**이후 버전 설정**: `TRINO_ALLOWED_SCHEMAS`(노출 스키마 제한), `OAUTH_MODE`와 `OAUTH_PROVIDER`(Okta, Google, Azure AD), `TRINO_ENABLE_IMPERSONATION`(로그인한 사용자 권한으로 실행)
+
+- v1.5.0의 쓰기 차단은 문자열 검사 방식이라 Trino 자체 권한도 제한해야 한다.
+- `TRINO_SSL_INSECURE`는 `false`로 바꾸는 편이 안전하다.
+- 원본이 없으므로 [txn2/mcp-trino](https://github.com/txn2/mcp-trino)를 대신 볼 만하다. 별개 프로젝트라 툴 이름과 설정은 다르다.
+
+## 4. oracle-db-mcp-java-toolkit
+
+[oracle/mcp](https://github.com/oracle/mcp/tree/main/src/oracle-db-mcp-java-toolkit). YAML에 SQL을 적으면 새 MCP 툴이 되는 것이 핵심이다.
+
+**기능 (toolset)**
+
+- **database-operator**: `read-query`, `write-query`, `table`, `transaction`, `db-ping`, `db-metrics-range`, `explain-plan`
+- **log-analyzer**: JDBC 로그와 RDBMS/SQLNet 트레이스 분석 (DB 연결 불필요)
+- **rag**: 문서 임베딩, 벡터 저장소, 유사도 검색 (DB에 ONNX 모델 필요)
+- **mcp-admin**: 실행 중 툴 편집 등 (명시해야만 켜짐)
+
+| 속성 | 의미 |
+|---|---|
+| `db.url`, `db.user`, `db.password` | DB 접속 |
+| `tools` | 켤 툴 또는 toolset |
+| `configFile` | 데이터소스와 커스텀 툴 YAML |
+| `runtimeConfigFile` | `-D` 속성을 대신하는 배포 설정 YAML |
+| `transport`, `https.port`, `certificatePath` | HTTP와 TLS |
+| `auth.*` | OAuth2 (introspection 또는 JWT) |
+| `deepsec.*` | 최종 사용자별 DB 권한 적용 |
+
+```yaml
+dataSources:
+  prod-db:
+    url: jdbc:oracle:thin:@host:1521/ORCLPDB1
+    user: ${user}
+    password: ${password}
+tools:
+  hotels-by-name:
+    dataSource: prod-db
+    description: 이름으로 호텔 조회
+    parameters:
+      - { name: name, type: string, description: 호텔 이름, required: true }
+    statement: SELECT * FROM hotels WHERE name LIKE '%' || :name || '%'
+```
+
+- `-Dtools`를 생략하면 `write-query`와 테이블 삭제까지 켜진다. `-Dtools=read-query,explain-plan`처럼 좁히고 DB 계정도 읽기 전용으로 쓴다.
+- Oracle은 정식 지원 제품으로 SQLcl MCP Server를 따로 안내한다.

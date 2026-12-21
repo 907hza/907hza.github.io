@@ -1,0 +1,172 @@
+---
+layout: '@/layouts/Markdown.astro'
+title: 게이트웨이와 권한
+description: 외부 서비스(토스, Snowflake, 게이트웨이 제품)의 구성과 권한 판단 방식, 최종 구성
+sidebarLabel: 게이트웨이와 권한
+order: 4
+---
+
+사용자(LLM)는 앞단에만 접근한다. 앞단이 권한과 메타데이터를 확인하고, 통과한 쿼리만 뒷단 실행기로 보낸다. 뒷단에는 사용자가 직접 닿을 수 없다. 다른 곳은 이런 구성을 어떻게 하는지 확인하고 추렸다.
+
+> 2026년 12월 기준으로 각 제품의 공식 문서, 토스 기술 블로그, 저장소 코드를 확인했다. 제품을 직접 써 보지는 않았다. AgentCore Gateway, Databricks의 `system.ai.dbsql` 등 일부는 프리뷰나 베타라 바뀔 수 있다.
+
+## 외부 사례
+
+| 사례 | 구조 | 가져올 점 |
+|---|---|---|
+| IBM ContextForge, agentgateway | 여러 MCP 앞에 게이트웨이 하나 | 단일 입구, 팀별 RBAC, 툴 단위 정책, 감사 로그 |
+| AWS Bedrock AgentCore Gateway | 들어오는 인증과 나가는 인증을 분리 | 사용자 인증은 게이트웨이에서, 뒷단 자격증명은 게이트웨이가 보관 |
+| Azure API Management | 기존 MCP 서버 앞에 API 게이트웨이 | 키·IP·MCP 세션 단위 호출 제한, 초과 시 `429` |
+| Docker MCP Gateway | 인터셉터로 툴 호출 전후에 검사 | 호출 전 인자 검사, 호출 후 결과 마스킹 |
+| Databricks 관리형 MCP | 호출한 사람의 Unity Catalog 권한으로 SQL 실행 | 최종 권한은 데이터 플랫폼이 판단 |
+| Snowflake 관리형 MCP | MCP 서버와 툴에 RBAC | SQL 툴에 읽기 전용·타임아웃 |
+| Google MCP Toolbox for Databases | 인증된 파라미터 | 사용자 ID를 토큰에서 꺼내 SQL 파라미터에 넣음. LLM이 바꿀 수 없음 |
+| Bytebase DBHub | SQL 툴과 커스텀 툴에 `readonly`, `max_rows` | 파라미터로 `LIMIT`을 크게 줘도 행 수 상한 유지 |
+
+**파티션이나 인덱스 사용을 검사해서 막는 기능은 확인한 제품 중에 없었다.** 이 부분은 직접 만들어야 한다.
+
+## 권한은 두 층으로 나뉜다
+
+| 층 | 판단하는 것 | 판단하는 곳 | 근거 |
+|---|---|---|---|
+| 툴 호출 권한 | 이 사용자가 이 툴을 부를 수 있나 | 게이트웨이 | 로그인 토큰의 그룹·역할 + 게이트웨이 정책 |
+| 데이터 권한 | 이 사용자가 이 테이블·행·컬럼을 볼 수 있나 | DB 또는 데이터 플랫폼 | DB의 권한(GRANT, Ranger, OPA 등) |
+
+조사한 곳 대부분은 게이트웨이가 **테이블 권한을 직접 조회하지 않는다.** 게이트웨이는 토큰으로 툴 호출만 판단하고, 사용자가 누구인지를 DB까지 전달해 데이터 권한은 DB가 판단하게 한다. 권한을 두 곳에 따로 관리하면 어긋나기 때문이다.
+
+### 토스
+
+토스 기술 블로그에서 DB 전용 MCP를 다룬 글은 찾지 못했다. 가장 가까운 글은 [AI 플랫폼 글](https://toss.tech/article/ai-platform-foundation)(MCP Gateway)과 [망분리 환경의 Agent Platform 설계기](https://toss.tech/article/agent-platform-foundation)다.
+
+| 항목 | 방식 |
+|---|---|
+| 툴 등록 | MCP 서버의 툴마다 보안 요건, 개인정보 등급, 데이터 처리 방식을 검토한다. 프로젝트는 등록된 툴을 쓰려면 신청해야 한다. |
+| 데이터 등급 | L1(주민번호, 계좌번호 등)부터 L4(익명·집계)까지 나누고, 등급과 환경에 따라 승인한다. |
+| 호출마다 검사 | MCP Gateway가 프로젝트, 서버, RPC 메서드, 툴 이름을 매번 확인한다. |
+| 데이터 권한 | 툴을 실행할 권한과 데이터를 읽을 권한은 별개다. 연결된 업무 서비스가 계정의 데이터 접근을 따로 확인한다. |
+| 자격증명 | 에이전트 실행 환경에는 플랫폼 DB 인증정보를 넘기지 않는다. 요청에는 자리표시 값을 넣고, 프록시가 정해진 목적지로 나갈 때만 실제 키로 바꾼다. |
+| 격리 | 에이전트 코드는 샌드박스에서 실행하고, 나가는 요청은 프록시가 목적지를 검사한다. 툴 목록을 숨기는 것만으로는 부족하다고 본다. 셸 명령으로 같은 파일을 열 수 있기 때문이다. |
+
+쿼리 검증(읽기 전용, 행 수, 파티션, 실행 계획)은 두 글에 나오지 않는다.
+
+### Snowflake
+
+권한을 게이트웨이가 아니라 **Snowflake 역할(role) 하나**로 관리한다. MCP 서버도 DB 안의 객체다. ([문서](https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-agents-mcp))
+
+| 항목 | 방식 |
+|---|---|
+| 서버 생성 | `CREATE MCP SERVER ... FROM SPECIFICATION $$ tools: ... $$` |
+| 로그인 | Snowflake OAuth(기본), 외부 IdP OAuth(Okta, Entra ID), 프로그램 액세스 토큰 |
+| 실행 역할 | 로그인한 사용자의 `DEFAULT_ROLE`. 보조 역할은 기본으로 끄고(`OAUTH_USE_SECONDARY_ROLES = NONE`), 허용 역할은 `ALLOWED_ROLES_LIST`로 제한 |
+| 서버 권한 | `GRANT USAGE ON MCP SERVER`가 있어야 접속·툴 목록·호출 가능 |
+| 툴 권한 | 툴마다 따로 필요. 에이전트는 `USAGE ON AGENT`, 시맨틱 뷰는 `SELECT`, 함수는 `USAGE`. 권한이 없으면 툴 목록에서도 빠짐 |
+| 데이터 권한 | SQL은 호출한 사용자의 역할로 실행되므로 테이블 권한도 그대로 적용 |
+
+```yaml
+tools:
+  - name: "run_sql"
+    type: "SYSTEM_EXECUTE_SQL"
+    config:
+      read_only: true        # 기본값 true. SELECT만 허용
+      query_timeout: 600     # 초
+      warehouse: "MCP_WH"    # 생략하면 사용자 기본 웨어하우스
+```
+
+- 계정 파라미터 `CORTEX_MCP_SERVER_FORCE_SQL_EXEC_READ_ONLY`를 `TRUE`로 두면 모든 SQL 툴이 읽기 전용이 된다.
+- 응답은 250KB에서 잘린다. 스캔량이나 비용을 제한하는 설정은 문서에 없고, 웨어하우스와 타임아웃으로 조절한다.
+- 업무용 서버에는 **Cortex Agent 하나만** 노출하라고 권장한다. 같은 서버에 SQL 툴을 두면 에이전트의 시맨틱 뷰와 검증된 쿼리를 건너뛸 수 있기 때문이다.
+- 자유 SQL이 필요하면 **별도 서버 + 최소 권한 전용 역할**로 분리한다.
+- Cortex Analyst 툴은 SQL을 만들기만 하고 실행하지 않는다.
+- 툴의 `readOnlyHint` 같은 주석은 힌트일 뿐 보안 장치가 아니다.
+
+### 게이트웨이 제품
+
+| 제품 | 권한 정보를 가져오는 곳 | 판단 방식 |
+|---|---|---|
+| agentgateway | 로그인 JWT의 claim | CEL 식. 예: `"admin" in jwt.roles && mcp.tool.name == "admin_tool"`. 거부되면 HTTP 403 |
+| AWS AgentCore Gateway | JWT의 `sub`와 claim (예: Cognito 그룹) | Cedar 정책. 툴 인자는 `context.input`으로 검사. 사용자 정보는 에이전트가 넘긴 값이 아니라 토큰에서 읽음 |
+| IBM ContextForge | SSO 그룹 (Entra ID, Okta, GitHub org 등) | 그룹을 팀과 역할(platform_admin, team_admin, developer, viewer)에 매핑. 로그인할 때 동기화 |
+| Google MCP Toolbox | OIDC 토큰의 claim | 토큰 값을 SQL 파라미터에 자동으로 넣음 |
+
+- agentgateway는 정책을 평가할 때 툴 인자를 못 볼 수 있어 SQL 내용으로는 판단하기 어렵다(문서 안에서도 설명이 엇갈림).
+- agentgateway에서 계산할 수 없는 `deny` 규칙은 아무것도 막지 못한다. `allow` 위주로 쓴다.
+
+## 추린 원칙
+
+1. **입구는 하나**: 사용자는 게이트웨이에만 접속하고 실행기는 내부망에 둔다.
+2. **인증은 앞에서, 자격증명은 뒤에**: 사용자 토큰을 뒷단까지 그대로 넘기지 않는다. [MCP 보안 지침](https://modelcontextprotocol.io/docs/tutorials/security/security_best_practices)도 토큰 전달(token passthrough)을 금지한다.
+3. **최종 권한은 DB가**: 게이트웨이의 권한 검사는 1차 필터다.
+4. **사용자 값은 LLM이 못 바꾸게**: 사용자 ID, 서비스, 허용 스키마는 토큰에서 가져온다. LLM이 넘긴 인자는 믿지 않는다.
+5. **SQL 자유도는 최소로**: 정해진 파라미터 툴을 기본으로 하고, 자유 SQL은 검사를 통과한 것만 실행한다.
+6. **호출 전후 훅**: 호출 전에는 권한과 계획을 검사하고, 호출 후에는 행 수 제한과 마스킹을 한다.
+7. **호출 제한과 감사**: 사용자·서비스별 호출 수를 제한하고, 누가 어떤 SQL을 실행했는지 남긴다.
+
+## 최종 구성
+
+```text
+사용자 LLM 앱
+    │  OAuth 로그인 (사용자는 여기만 접근 가능)
+    ▼
+앞단 게이트웨이 MCP
+  ① 인증·호출 제한
+  ② 권한 조회 (토큰의 그룹 + 게이트웨이 정책)
+  ③ 메타데이터·실행 계획 검사 (파티션, 인덱스, 테이블 크기)
+  ④ 감사 로그
+    │  내부망, mTLS 또는 서비스 토큰 (앞단만 호출 가능)
+    ▼
+뒷단 실행기 (서비스별, DB 계정 보관)
+    │  서비스 계정 또는 사용자 위임
+    ▼
+Trino / Oracle ── 테이블·행 권한 판단 (OPA, Ranger, DB 역할)
+```
+
+| 계층 | 하는 일 | 후보 |
+|---|---|---|
+| 앞단 | 인증, 호출 제한, 권한 조회, 파티션·인덱스 검사, 감사 | 직접 개발하거나, ContextForge·agentgateway 같은 게이트웨이에 검사 로직만 추가 |
+| 뒷단 | 검사를 통과한 SQL 실행, 타임아웃, 행 수 제한 | txn2/mcp-trino, Oracle toolkit, 또는 단순한 내부 API |
+| DB | 최종 권한, 파티션 필터 필수, 스캔량·동시 실행 제한 | [쿼리 검증·실행 설계](/ko/work/mcp/query-guard)와 [여러 서비스가 함께 쓰는 구조](/ko/work/mcp/multi-service)의 설정 |
+
+**PK를 LLM이 전달하던 처음 구성과의 차이**
+
+- 앞단이 뒷단을 직접 호출하므로 LLM은 뒷단을 보지 못한다.
+- 검사를 통과한 SQL을 앞단이 그대로 넘기므로 PK와 공유 저장소가 필요 없다.
+
+**직접 접근을 막는 조건**
+
+1. 뒷단은 외부에 열지 않는다. 쿠버네티스라면 Ingress 없이 NetworkPolicy로 앞단 Pod만 허용한다.
+2. 뒷단은 앞단의 자격증명(mTLS 또는 서비스 토큰)만 받는다.
+3. 실행용 DB 계정 정보는 뒷단에만 두고 사용자에게 주지 않는다.
+4. DB 쪽 제한은 그대로 건다. 앞단 검사에 버그가 있을 때 마지막 방어선이다.
+
+### 테이블 권한은 DB가 판단하게 한다
+
+| DB | 사용자를 DB까지 전달하는 방법 | 권한을 저장하는 곳 |
+|---|---|---|
+| Trino | 서비스 계정으로 접속하고 `X-Trino-User`로 사용자를 지정(위임). Trino 쪽에 서비스 계정이 누구를 위임할 수 있는지 규칙을 둔다 | 파일 기반 권한, OPA, Ranger |
+| Oracle | Oracle toolkit의 DeepSec: 사용자 JWT를 JDBC로 넘기면 DB가 토큰 claim으로 데이터 역할을 켠다. 또는 프록시 인증(`GRANT CONNECT THROUGH`) | DB 역할, VPD |
+
+- tuannvm/mcp-trino 최신 문서에는 OAuth 사용자로 위임하는 기능이 있다(`TRINO_ENABLE_IMPERSONATION`, `TRINO_IMPERSONATION_FIELD`). txn2/mcp-trino 코드에서는 위임 기능을 찾지 못했다.
+- Oracle DeepSec은 사용자 토큰이 `iss`, `sub`가 있는 서명된 JWT여야 한다. DB 쪽에서 Deep Data Security를 지원해야 하는데, 지원 버전은 확인하지 못했다.
+- 프록시 인증은 Oracle toolkit에서 지원하는지 확인하지 못했다. 직접 만드는 실행기라면 JDBC `openProxySession`을 쓸 수 있다.
+- 사용자별 권한이 필요 없으면 서비스별 계정으로 충분하다. 이때는 감사 로그에 사용자를 남겨야 한다.
+
+### 확인이 필요한 점
+
+- 앞단이 메타데이터를 조회하려면 딕셔너리 조회 권한이 필요하다. `EXPLAIN`은 엔진에 따라 테이블 권한까지 요구할 수 있어 시험해 봐야 한다. 필요하면 EXPLAIN은 뒷단에 맡기고 앞단은 판정만 한다.
+- 앞단이 모든 요청의 입구가 된다. 상태를 두지 않고 복제본으로 늘리며, 메타데이터는 짧은 TTL로 캐시한다.
+- 게이트웨이 제품을 쓰면 인증, RBAC, 호출 제한, 감사는 얻지만 파티션·인덱스 검사는 직접 붙여야 한다. 직접 개발하면 의존성은 줄지만 인증과 감사도 만들어야 한다.
+
+## 참고
+
+- [MCP 공식 문서](https://modelcontextprotocol.io), [MCP 보안 지침](https://modelcontextprotocol.io/docs/tutorials/security/security_best_practices)
+- 토스: [AI 플랫폼](https://toss.tech/article/ai-platform-foundation), [Agent Platform 설계기](https://toss.tech/article/agent-platform-foundation), [사내 MCP 서버](https://toss.tech/article/internal-mcp-server)
+- [Snowflake 관리형 MCP](https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-agents-mcp)
+- [Databricks 관리형 MCP](https://docs.databricks.com/aws/en/agents/mcp/managed-mcp), [Databricks SQL MCP](https://docs.databricks.com/aws/en/agents/mcp-tools/databricks-sql)
+- [ContextForge 아키텍처 패턴](https://ibm.github.io/mcp-context-forge/latest/best-practices/mcp-architecture-patterns/), [ContextForge RBAC](https://ibm.github.io/mcp-context-forge/latest/manage/rbac/)
+- [agentgateway MCP 권한](https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/authorization/mcp-authz/)
+- [AgentCore Gateway](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway.html), [AgentCore Policy 인증 흐름](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/policy-authorization-flow.html)
+- [Azure API Management로 MCP 서버 노출](https://learn.microsoft.com/azure/api-management/expose-existing-mcp-server)
+- [Docker MCP Gateway](https://docs.docker.com/ai/mcp-gateway/)
+- [MCP Toolbox AuthServices](https://googleapis.github.io/genai-toolbox/resources/authservices), [DBHub](https://github.com/bytebase/dbhub)
+- [Trino OPA 권한](https://trino.io/docs/current/security/opa-access-control.html), [Trino 사용자 매핑](https://trino.io/docs/current/security/user-mapping.html)
+- [Oracle JDBC 프록시 인증](https://docs.oracle.com/en/database/oracle/oracle-database/26/jjdbc/proxy-authentication.html)

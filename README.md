@@ -41,4 +41,4 @@ draft: true         # (선택) 사이드바에서 숨기기
 
 하위 메뉴(하위 폴더)도 같은 방식으로, 그 폴더의 `overview.mdx` frontmatter에 `subsectionName`(메뉴 제목), `subsectionOrder`(섹션 안 순서)를 적는다.
 
-로드맵 단계별 폴더: `cs-basics`(0) · `programming-sql`(1) · `db-modeling`(2) · `pipeline`(3) · `distributed-streaming`(4) · `cloud-dataops`(5) · `lakehouse-governance`(6) · `ai-data`(7) · `work`(8, 업무 관련: `semiconductor` 반도체)
+로드맵 단계별 폴더: `cs-basics`(0) · `programming-sql`(1) · `db-modeling`(2) · `pipeline`(3) · `distributed-streaming`(4) · `cloud-dataops`(5) · `lakehouse-governance`(6) · `ai-data`(7) · `work`(8, 업무 관련: `semiconductor` 반도체, `mcp` MCP)
