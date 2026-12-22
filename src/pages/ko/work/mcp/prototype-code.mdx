@@ -21,7 +21,7 @@ order: 8
 | `gateway/audit.py` | 감사 로그(JSON Lines), 사용자별 분당 호출 제한 |
 | `gateway/evaluate.py` | 검증된 질의 SQL과 생성 SQL의 결과 비교 |
 | `gateway/drift.py` | YAML과 카탈로그의 차이 검사 |
-| `executor/app.py` | 메타데이터·실행 계획·실행 API. DB 계정은 여기에만 |
+| `executor/app.py` | 메타데이터·실행 계획·실행 API. 역할 헤더로 DB 계정 선택. DB 계정은 여기에만 |
 
 ## 툴 4개
 
@@ -38,12 +38,13 @@ order: 8
 1. ServiceGate   토큰 서명이 맞는데 그룹이 주소의 서비스와 다르면 403
 2. SDK 인증      토큰이 없거나 틀리면 401 (JwtVerifier)
 3. 툴 시작       current_user: 토큰에서 사용자·그룹을 다시 읽음 (LLM 인자는 안 믿음)
+                 role_for: 그룹 → 데이터 역할, 역할이 볼 수 있는 시맨틱 모델(view)만 사용
                  호출 제한: 사용자당 분당 60회
 4. guard         sqlglot으로 SELECT 한 문장인지, 등록된 테이블인지
                  실행기 /explain → Trino EXPLAIN (TYPE IO) / Oracle EXPLAIN PLAN
                  파티션 조건·범위, 파티션 전체 스캔, 큰 테이블 풀 스캔 판정
-5. 실행기 /execute  서비스 계정으로 실행, 행 수 상한, 타임아웃, 사용자 이름 전달
-6. 감사 로그     사용자, 그룹, 서비스, 툴, SQL, 판정, 행 수, 검사 메모, 시간
+5. 실행기 /execute  역할별 DB 계정으로 실행, 행 수 상한, 타임아웃, 사용자 이름 전달
+6. 감사 로그     사용자, 그룹, 서비스, 역할, 툴, SQL, 판정, 행 수, 검사 메모, 시간
 7. 응답          "N행" + CSV + 검사 메모 + SQL
 ```
 
@@ -107,20 +108,24 @@ def build_server(model: Model) -> MCPServer:
         ),
     )
     max_rows_cap = model.rules.get("max_rows", 1000)
+    views = {role: model.view(role) for role in model.roles}
 
     def begin(tool: str):
+        """토큰으로 사용자와 데이터 역할을 정한다. LLM이 넘긴 인자로는 바꿀 수 없다."""
         user = current_user(model.allowed_groups)
+        role = model.role_for(user.groups)
         if not audit.limiter.allow(user.sub):
-            audit.write(user=user.sub, service=model.service, tool=tool, verdict="rate_limited")
+            audit.write(user=user.sub, service=model.service, role=role, tool=tool, verdict="rate_limited")
             raise ToolError("호출이 너무 많습니다. 1분 뒤에 다시 시도하세요")
-        return user
+        return user, views[role]
 
-    async def run_checked(user, tool: str, sql: str, limit: int, extra: dict) -> str:
+    async def run_checked(user, view: Model, tool: str, sql: str, limit: int, extra: dict) -> str:
         started = time.monotonic()
         limit = max(1, min(limit, max_rows_cap))
-        record = dict(user=user.sub, groups=list(user.groups), service=model.service, tool=tool, sql=sql, **extra)
+        record = dict(user=user.sub, groups=list(user.groups), service=model.service, role=view.role,
+                      tool=tool, sql=sql, **extra)
         try:
-            notes = await check(sql, model, EXECUTOR)
+            notes = await check(sql, view, EXECUTOR)
         except Rejected as e:
             audit.write(**record, verdict="rejected", reason=str(e))
             raise ToolError(f"거부: {e}")
@@ -128,7 +133,7 @@ def build_server(model: Model) -> MCPServer:
             audit.write(**record, verdict="rejected", reason=f"plan: {e}")
             raise ToolError(f"실행 계획을 만들 수 없습니다: {e}")
         try:
-            result = await EXECUTOR.execute(model.service, sql, limit, end_user=user.sub)
+            result = await EXECUTOR.execute(model.service, view.role, sql, limit, end_user=user.sub)
         except ExecutorError as e:
             audit.write(**record, verdict="db_error", reason=str(e))
             raise ToolError(f"DB 오류: {e}")
@@ -143,31 +148,31 @@ def build_server(model: Model) -> MCPServer:
     @mcp.tool()
     async def search_semantic(question: str) -> str:
         """질문과 관련된 지표(metric)·차원(dimension)·테이블·예시를 최대 5개 찾는다."""
-        user = begin("search_semantic")
-        hits = model.search(question)
-        audit.write(user=user.sub, service=model.service, tool="search_semantic", question=question,
-                    hits=[h.name for h in hits])
+        user, view = begin("search_semantic")
+        hits = view.search(question)
+        audit.write(user=user.sub, service=model.service, role=view.role, tool="search_semantic",
+                    question=question, hits=[h.name for h in hits])
         if not hits:
-            return ("관련 항목이 없습니다. 지표: " + ", ".join(model.metrics)
-                    + " / 테이블: " + ", ".join(model.tables))
+            return ("관련 항목이 없습니다. 지표: " + ", ".join(view.metrics)
+                    + " / 테이블: " + ", ".join(view.tables))
         return "\n".join(h.line for h in hits)
 
     @mcp.tool()
     async def describe(names: list[str]) -> str:
         """지표·차원·테이블 이름을 받아 정의를 돌려준다. 테이블은 컬럼 타입과 파티션 키 포함."""
-        user = begin("describe")
+        user, view = begin("describe")
         out = []
         for name in names[:5]:
-            if name in model.metrics:
-                out.append(model.describe_metric(name))
-            elif name in model.dimensions:
-                out.append(model.describe_dimension(name))
-            elif name in model.tables:
-                meta = await EXECUTOR.metadata(model.service, model.physical(name))
-                out.append(model.describe_table(name, meta))
+            if name in view.metrics:
+                out.append(view.describe_metric(name))
+            elif name in view.dimensions:
+                out.append(view.describe_dimension(name))
+            elif name in view.tables:
+                meta = await EXECUTOR.metadata(model.service, view.role, view.physical(name))
+                out.append(view.describe_table(name, meta))
             else:
                 out.append(f"{name}: 없음")
-        audit.write(user=user.sub, service=model.service, tool="describe", names=names)
+        audit.write(user=user.sub, service=model.service, role=view.role, tool="describe", names=names)
         return "\n\n".join(out)
 
     @mcp.tool()
@@ -175,24 +180,24 @@ def build_server(model: Model) -> MCPServer:
                            end_date: str | None = None, limit: int = config.DEFAULT_RESULT_ROWS) -> str:
         """정의된 지표를 차원별로 집계한다. SQL은 게이트웨이가 만든다.
         기간(YYYY-MM-DD, 양 끝 포함)을 생략하면 기본 기간을 쓴다."""
-        user = begin("query_metric")
+        user, view = begin("query_metric")
         group_by = group_by or []
         try:
-            start_d, end_d = model.resolve_period(start_date, end_date)
-            sql = model.compile_metric(metric, group_by, start_d, end_d)
+            start_d, end_d = view.resolve_period(start_date, end_date)
+            sql = view.compile_metric(metric, group_by, start_d, end_d)
         except SemanticError as e:
-            audit.write(user=user.sub, service=model.service, tool="query_metric", verdict="rejected",
-                        reason=str(e), metric=metric, group_by=group_by)
+            audit.write(user=user.sub, service=model.service, role=view.role, tool="query_metric",
+                        verdict="rejected", reason=str(e), metric=metric, group_by=group_by)
             raise ToolError(str(e))
-        text = await run_checked(user, "query_metric", sql, limit,
+        text = await run_checked(user, view, "query_metric", sql, limit,
                                  {"metric": metric, "group_by": group_by})
         return f"기간 {start_d}~{end_d} · " + text
 
     @mcp.tool()
     async def run_sql(sql: str, limit: int = config.DEFAULT_RESULT_ROWS) -> str:
         """SELECT 한 문장을 검사한 뒤 실행한다. 파티션 조건이 없거나 범위가 넓으면 거부된다."""
-        user = begin("run_sql")
-        return await run_checked(user, "run_sql", sql.strip().rstrip(";"), limit, {})
+        user, view = begin("run_sql")
+        return await run_checked(user, view, "run_sql", sql.strip().rstrip(";"), limit, {})
 
     return mcp
 
@@ -364,7 +369,11 @@ class Model:
         self.service: str = raw["service"]
         self.engine: str = raw["engine"]
         self.description: str = raw.get("description", "")
-        self.allowed_groups: list[str] = raw["allowed_groups"]
+        # 그룹 → 데이터 역할. 위에서부터 처음 맞는 것을 쓴다(권한이 넓은 역할을 위에 둔다)
+        self.access: list[dict] = raw["access"]
+        self.roles: dict = raw["roles"]
+        self.allowed_groups: list[str] = [a["group"] for a in self.access]
+        self.role: str | None = raw.get("_role")
         self.rules: dict = raw.get("rules", {})
         self.tables: dict = raw.get("tables", {})
         self.metrics: dict = raw.get("metrics", {})
@@ -373,6 +382,34 @@ class Model:
         self.verified: list = raw.get("verified_queries", [])
         self.default_catalog = raw.get("default_catalog")
         self.default_schema = raw.get("default_schema")
+
+    # ---------- 역할 ----------
+
+    def role_for(self, groups) -> str | None:
+        for a in self.access:
+            if a["group"] in groups:
+                return a["role"]
+        return None
+
+    def view(self, role: str) -> "Model":
+        """역할이 볼 수 있는 테이블만 남긴 모델. 지표·차원·조인·예시도 그 테이블 기준으로 거른다.
+        정확도와 토큰을 위한 것이고, 실제 데이터 권한은 DB가 판단한다."""
+        if role not in self.roles:
+            raise SemanticError(f"정의되지 않은 역할: {role}")
+        keep = set(self.roles[role]["tables"])
+        raw = dict(self.raw)
+        raw["_role"] = role
+        raw["tables"] = {k: v for k, v in self.tables.items() if k in keep}
+        raw["metrics"] = {k: v for k, v in self.metrics.items() if v["table"] in keep}
+        raw["dimensions"] = {k: v for k, v in self.dimensions.items() if v["table"] in keep}
+        raw["joins"] = [j for j in self.joins
+                        if j["left"].split(".")[0] in keep and j["right"].split(".")[0] in keep]
+        raw["verified_queries"] = [
+            v for v in self.verified
+            if v["metric_call"]["metric"] in raw["metrics"]
+            and all(g in raw["dimensions"] for g in v["metric_call"].get("group_by", []))
+        ]
+        return Model(raw)
 
     # ---------- 이름 정규화 ----------
 
@@ -619,7 +656,7 @@ def check_tables(tables: set[str], model: Model) -> None:
     allowed = model.allowed_physical()
     for t in sorted(tables):
         if t not in allowed:
-            raise Rejected(f"{t}는 {model.service} 서비스에서 쓸 수 없는 테이블입니다. "
+            raise Rejected(f"{t}는 {model.service} 서비스의 {model.role} 역할에서 쓸 수 없는 테이블입니다. "
                            f"사용 가능: {', '.join(sorted(allowed))}")
 
 
@@ -627,7 +664,7 @@ async def check_trino(sql: str, model: Model, ex: ExecutorClient) -> list[str]:
     stmt = parse_select(sql, model)
     check_tables(referenced_tables(stmt, model), model)
     try:
-        io = (await ex.explain(model.service, sql))["io"]
+        io = (await ex.explain(model.service, model.role, sql))["io"]
     except ExecutorError as e:
         # 엔진의 파티션 필터 필수 설정이 EXPLAIN 단계에서 먼저 거부한 경우: 힌트로 바꾼다
         m = re.search(r"Filter required on (\S+) for at least one partition column: (\w+)", str(e))
@@ -641,7 +678,7 @@ async def check_trino(sql: str, model: Model, ex: ExecutorClient) -> list[str]:
     for info in io.get("inputTableColumnInfos", []):
         t = info["table"]
         fq = f"{t['catalog']}.{t['schemaTable']['schema']}.{t['schemaTable']['table']}"
-        meta = await ex.metadata(model.service, fq)
+        meta = await ex.metadata(model.service, model.role, fq)
         pkeys = meta.get("partition_keys", [])
         if not pkeys:
             continue
@@ -675,9 +712,9 @@ async def check_oracle(sql: str, model: Model, ex: ExecutorClient) -> list[str]:
     stmt = parse_select(sql, model)
     tables = referenced_tables(stmt, model)
     check_tables(tables, model)
-    metas = {t: await ex.metadata(model.service, t) for t in tables}
+    metas = {t: await ex.metadata(model.service, model.role, t) for t in tables}
     index_owner = {idx: t for t, m in metas.items() for idx in m.get("indexes", {})}
-    plan = (await ex.explain(model.service, sql))["plan"]
+    plan = (await ex.explain(model.service, model.role, sql))["plan"]
     by_id = {row["id"]: row for row in plan}
     children: dict[int, list[dict]] = {}
     for row in plan:
@@ -772,29 +809,31 @@ class ExecutorClient:
             timeout=httpx.Timeout(60.0),
         )
         # 메타데이터는 짧은 TTL로 캐시한다. 권한 정보는 캐시하지 않는다(DB가 매번 판단).
-        self._meta_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+        self._meta_cache: dict[tuple[str, str, str], tuple[float, dict]] = {}
 
-    async def _post(self, service: str, action: str, body: dict, end_user: str = "gateway") -> dict:
-        resp = await self.http.post(f"/v1/{service}/{action}", json=body, headers={"X-End-User": end_user})
+    async def _post(self, service: str, role: str, action: str, body: dict, end_user: str = "gateway") -> dict:
+        # 역할에 따라 실행기가 다른 DB 계정으로 접속한다. 역할은 게이트웨이가 토큰으로 정한다
+        resp = await self.http.post(f"/v1/{service}/{action}", json=body,
+                                    headers={"X-End-User": end_user, "X-Data-Role": role})
         data = resp.json()
         if resp.status_code != 200:
             raise ExecutorError(data.get("error", resp.text), db_error=data.get("db_error", False))
         return data
 
-    async def metadata(self, service: str, table: str, refresh: bool = False) -> dict:
-        key = (service, table)
+    async def metadata(self, service: str, role: str, table: str, refresh: bool = False) -> dict:
+        key = (service, role, table)
         hit = self._meta_cache.get(key)
         if hit and not refresh and hit[0] > time.monotonic():
             return hit[1]
-        data = await self._post(service, "metadata", {"table": table})
+        data = await self._post(service, role, "metadata", {"table": table})
         self._meta_cache[key] = (time.monotonic() + config.METADATA_TTL_SECONDS, data)
         return data
 
-    async def explain(self, service: str, sql: str) -> dict:
-        return await self._post(service, "explain", {"sql": sql})
+    async def explain(self, service: str, role: str, sql: str) -> dict:
+        return await self._post(service, role, "explain", {"sql": sql})
 
-    async def execute(self, service: str, sql: str, max_rows: int, end_user: str) -> dict:
-        return await self._post(service, "execute", {"sql": sql, "max_rows": max_rows}, end_user=end_user)
+    async def execute(self, service: str, role: str, sql: str, max_rows: int, end_user: str) -> dict:
+        return await self._post(service, role, "execute", {"sql": sql, "max_rows": max_rows}, end_user=end_user)
 ```
 
 ```python title="gateway/audit.py"
@@ -894,7 +933,8 @@ def _normalized(result: dict) -> list[tuple]:
 async def main() -> int:
     ex = ExecutorClient()
     failures = 0
-    for model in load_models(config.SEMANTIC_DIR).values():
+    for base in load_models(config.SEMANTIC_DIR).values():
+        model = base.view(base.access[0]["role"])  # 가장 넓은 역할 기준
         for v in model.verified:
             start_d, end_d = model.resolve_period(None, None)
             sql = v["sql"].format(start=start_d.isoformat(), end=end_d.isoformat(),
@@ -904,8 +944,8 @@ async def main() -> int:
             try:
                 await check(sql, model, ex)
                 await check(compiled, model, ex)
-                expected = await ex.execute(model.service, sql, 1000, end_user="evaluate")
-                actual = await ex.execute(model.service, compiled, 1000, end_user="evaluate")
+                expected = await ex.execute(model.service, model.role, sql, 1000, end_user="evaluate")
+                actual = await ex.execute(model.service, model.role, compiled, 1000, end_user="evaluate")
             except Exception as e:  # noqa: BLE001
                 failures += 1
                 print(f"FAIL {model.service}: {v['question']}: {e}")
@@ -944,9 +984,10 @@ from gateway.semantic import load_models
 async def main() -> int:
     ex = ExecutorClient()
     problems = 0
-    for model in load_models(config.SEMANTIC_DIR).values():
+    for base in load_models(config.SEMANTIC_DIR).values():
+        model = base.view(base.access[0]["role"])  # 가장 넓은 역할 기준
         for name, t in model.tables.items():
-            meta = await ex.metadata(model.service, model.physical(name), refresh=True)
+            meta = await ex.metadata(model.service, model.role, model.physical(name), refresh=True)
             actual = {c["name"] for c in meta["columns"]}
             documented = set(t.get("columns", {}))
             yaml_part = (t.get("partition") or {}).get("column")
@@ -981,6 +1022,8 @@ DB 접속 정보는 여기에만 있다. 게이트웨이의 서비스 토큰이 
 POST /v1/{service}/metadata  {"table": "..."}   컬럼, 파티션 키, 인덱스, 행 수
 POST /v1/{service}/explain   {"sql": "..."}     실행 계획 (실행하지 않음)
 POST /v1/{service}/execute   {"sql": "...", "max_rows": 100}
+
+헤더: Authorization(서비스 토큰), X-Data-Role(역할 → DB 계정), X-End-User(감사용 사용자)
 """
 
 import hmac
@@ -1175,9 +1218,15 @@ async def handle(request: Request) -> JSONResponse:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     service = request.path_params["service"]
     action = request.path_params["action"]
-    cfg = SERVICES.get(service)
-    if cfg is None:
+    svc = SERVICES.get(service)
+    if svc is None:
         return JSONResponse({"error": f"unknown service {service}"}, status_code=404)
+    # 역할마다 다른 DB 계정. 정의되지 않은 역할은 거부한다
+    role = request.headers.get("x-data-role", "")
+    if role not in svc["roles"]:
+        return JSONResponse({"error": f"unknown role {role!r} for {service}"}, status_code=403)
+    cfg = {**{k: v for k, v in svc.items() if k != "roles"}, **svc["roles"][role]}
+    pool_key = f"{service}:{role}"
     body = await request.json()
     end_user = request.headers.get("x-end-user", "unknown")
     engine = cfg["engine"]
@@ -1185,16 +1234,16 @@ async def handle(request: Request) -> JSONResponse:
     try:
         if action == "metadata":
             fn = (lambda: trino_metadata(cfg, body["table"])) if engine == "trino" else \
-                 (lambda: oracle_metadata(service, cfg, body["table"]))
+                 (lambda: oracle_metadata(pool_key, cfg, body["table"]))
         elif action == "explain":
             _require_select(body["sql"])
             fn = (lambda: trino_explain(cfg, body["sql"])) if engine == "trino" else \
-                 (lambda: oracle_explain(service, cfg, body["sql"]))
+                 (lambda: oracle_explain(pool_key, cfg, body["sql"]))
         elif action == "execute":
             _require_select(body["sql"])
             max_rows = max(1, min(int(body.get("max_rows", 100)), HARD_MAX_ROWS))
             fn = (lambda: trino_execute(cfg, body["sql"], max_rows, end_user)) if engine == "trino" else \
-                 (lambda: oracle_execute(service, cfg, body["sql"], max_rows, end_user))
+                 (lambda: oracle_execute(pool_key, cfg, body["sql"], max_rows, end_user))
         else:
             return JSONResponse({"error": f"unknown action {action}"}, status_code=404)
         result = await run_in_threadpool(fn)
@@ -1610,4 +1659,94 @@ def test_verified_queries_match_compiled_metrics():
 def test_semantic_yaml_matches_catalog():
     out = compose("exec", "-T", "gateway", "python", "-m", "gateway.drift")
     assert out.returncode == 0, out.stdout + out.stderr
+
+
+# ---------- 7. 같은 서비스 안에서 그룹별로 다른 권한 ----------
+# payment:    svc-payment → analyst (전체),  svc-payment-seoul → seoul (서울 주문만, user_id 가림, 회원 테이블 없음)
+# settlement: svc-settlement → finance (전체), svc-settlement-ops → ops (지급 테이블 없음)
+
+SEOUL = ("payment", f"seoul-{RUN}", ["svc-payment-seoul"])
+OPS = ("settlement", f"ops-{RUN}", ["svc-settlement-ops"])
+
+
+def test_unknown_group_is_403():
+    assert mcp_post("payment", issue("dave", ["svc-payment-viewer"])).status_code == 403
+
+
+def test_seoul_role_sees_only_seoul_rows():
+    # 같은 지표·같은 SQL이지만 DB의 행 필터 때문에 서울만 나온다
+    err, text = run(*SEOUL, "query_metric", {"metric": "revenue", "group_by": ["region"]})
+    assert not err, text
+    rows = text.split("\n\n")[0].splitlines()[2:]
+    assert rows and all(r.startswith("서울,") for r in rows)
+    err_a, text_a = run(*PAY, "query_metric", {"metric": "revenue", "group_by": ["region"]})
+    assert "부산" in text_a and "부산" not in text
+
+
+def test_seoul_role_user_id_masked():
+    err, text = run(*SEOUL, "run_sql", {"sql": f"SELECT order_id, user_id FROM orders WHERE dt = '{YESTERDAY}'", "limit": 5})
+    assert not err, text
+    rows = text.split("\n\n")[0].splitlines()[2:]
+    assert rows and all(r.split(",")[1] == "" for r in rows)
+
+
+def test_seoul_role_cannot_see_users_table():
+    err, text = run(*SEOUL, "run_sql", {"sql": "SELECT * FROM hive.payment.users"})
+    assert err and "seoul 역할에서 쓸 수 없는 테이블" in text
+    err, text = run(*SEOUL, "describe", {"names": ["users", "signup_channel"]})
+    assert "users: 없음" in text and "signup_channel: 없음" in text
+
+
+def test_seoul_role_semantic_is_filtered():
+    err, text = run(*SEOUL, "query_metric", {"metric": "buyer_count", "group_by": ["signup_channel"]})
+    assert err and "알 수 없는 차원 signup_channel" in text
+    err, text = run(*SEOUL, "search_semantic", {"question": "가입 경로별 구매자 수"})
+    assert "signup_channel" not in text and "example" not in text
+
+
+def test_highest_role_wins_with_two_groups():
+    both = ("payment", f"both-{RUN}", ["svc-payment-seoul", "svc-payment"])
+    err, text = run(*both, "query_metric", {"metric": "revenue", "group_by": ["region"]})
+    assert not err and "부산" in text
+
+
+def test_ops_role_cannot_see_payouts():
+    err, text = run(*OPS, "run_sql", {"sql": "SELECT * FROM settle.payouts WHERE payout_id = 12345"})
+    assert err and "ops 역할에서 쓸 수 없는 테이블" in text
+    err, text = run(*OPS, "query_metric", {"metric": "settle_amount", "group_by": ["category"]})
+    assert not err, text
+
+
+def test_finance_role_can_see_payouts():
+    err, text = run(*SET, "run_sql", {"sql": "SELECT * FROM settle.payouts WHERE payout_id = 12345"})
+    assert not err, text
+
+
+def test_role_is_recorded_in_audit_log():
+    run(*SEOUL, "search_semantic", {"question": "매출"})
+    lines = (ROOT / "logs" / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+    last = [json.loads(line) for line in lines if SEOUL[1] in line][-1]
+    assert last["role"] == "seoul"
+
+
+def test_executor_rejects_unknown_role():
+    script = ("import httpx,os;"
+              "r=httpx.post('http://executor:9000/v1/payment/execute',json={'sql':'SELECT 1'},"
+              "headers={'Authorization':'Bearer '+os.environ['EXECUTOR_SERVICE_TOKEN'],'X-Data-Role':'superuser'});"
+              "print(r.status_code)")
+    out = compose("exec", "-T", "gateway", "python", "-c", script)
+    assert out.stdout.strip() == "403"
+
+
+def test_db_enforces_seoul_account_directly():
+    # 게이트웨이를 건너뛰어도 DB 계정 자체가 막는다
+    assert "Access Denied" in trino_as("svc_payment_seoul", "SELECT * FROM hive.payment.users")
+    out = trino_as("svc_payment_seoul", f"SELECT DISTINCT region FROM hive.payment.orders WHERE dt = '{YESTERDAY}'")
+    assert "서울" in out and "부산" not in out
+
+
+def test_db_enforces_ops_account_directly():
+    out = compose("exec", "-T", "oracle", "bash", "-c",
+                  "echo 'SELECT COUNT(*) FROM settle.payouts;' | sqlplus -s svc_settle_ops/svc_settle_ops_pw@localhost:1521/FREEPDB1")
+    assert "ORA-00942" in out.stdout
 ```
