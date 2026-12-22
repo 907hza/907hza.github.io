@@ -1,0 +1,137 @@
+---
+layout: '@/layouts/Markdown.astro'
+title: '시맨틱 레이어: 자연어로 질의하기'
+description: '서비스별 시맨틱 모델 설계와 토스플레이스·Snowflake·Databricks 사례'
+sidebarLabel: '시맨틱 레이어'
+order: 6
+---
+
+
+자연어 질문을 SQL로 바꿔 실행하려면 LLM이 서비스의 용어와 테이블을 알아야 한다. 이 글은 그 지식을 어디에 어떻게 두는지 정리한다. 실제로 만들어 본 결과는 [로컬 구현](/ko/work/mcp/prototype)에 있다.
+
+> 2026-12-22 기준 토스 기술 블로그와 Snowflake, Databricks 공식 문서를 확인했다.
+
+## 결론
+
+중간 MCP에 도메인 지식과 DDL을 통째로 넣지 않는다. **서비스별 시맨틱 저장소**를 따로 두고, 앞단 MCP가 사용자 그룹에 맞는 저장소만 골라 질문에 필요한 만큼만 검색해 준다.
+
+## 무엇을 저장하나
+
+DDL에는 컬럼 이름과 타입만 있고 "매출"이 무엇인지는 없다. 구조 정보는 자동으로 뽑고, 사람은 뜻만 쓴다.
+
+| 항목 | 예시 | 출처 |
+|---|---|---|
+| 테이블·컬럼 구조 | 컬럼, 타입, 파티션 컬럼, 인덱스 | 카탈로그 자동 추출 (Trino `DESCRIBE`, Oracle `ALL_TAB_COLUMNS`·`ALL_INDEXES`) |
+| 지표 | 매출 = `sum(amount)`, 조건 `status = 'PAID'` | 사람 |
+| 차원 | 지역, 상품군, 가입 경로 | 사람 |
+| 조인 관계 | `orders.user_id = users.user_id` (N:1) | 사람 |
+| 동의어 | "GMV", "거래액", "매출"은 같은 지표 | 사람 |
+| 코드값 | `status`: PAID / CANCEL / REFUND | 자동 추출 + 사람 보완 |
+| 검증된 질의 | "지난주 지역별 매출" → 검증된 SQL | 사람 (정답 예시이자 평가셋) |
+| 기본 규칙 | 기간이 없으면 최근 7일, 최대 31일 | 사람 |
+
+## 실행 방식 두 가지
+
+| 방식 | 동작 | 장단점 |
+|---|---|---|
+| A. LLM이 SQL 작성 | 시맨틱 정보를 참고해 SQL을 쓰고 파티션·인덱스 검사를 거침 | 자유도가 높지만 지표 계산이 틀릴 수 있음 |
+| B. 시맨틱 레이어가 SQL 생성 | LLM은 지표·차원·기간만 고름. 예: `query_metric(metric="revenue", group_by=["region"])` | 파티션 조건과 조인을 항상 넣음. 지표 정의가 항상 같음 |
+
+자주 쓰는 지표는 B로 처리하고 나머지만 A로 넘긴다. A로 들어온 쿼리는 검사를 그대로 통과해야 한다. B로 만든 SQL도 같은 검사를 한 번 더 거친다.
+
+## 사용자 그룹과 매핑
+
+```text
+사용자 토큰 (groups: [svc-payment])
+   │
+   ▼
+앞단 게이트웨이  /payment/mcp
+   ├─ 그룹이 주소의 서비스와 맞는지 확인 (아니면 403)
+   ├─ payment.yaml 만 검색·설명·SQL 생성에 사용
+   ├─ 검사: 등록된 테이블인지, 파티션 범위, 풀 스캔
+   ▼
+실행기 → DB (최종 권한 판단은 DB)
+```
+
+- 시맨틱 정보를 숨기는 것은 정확도와 토큰을 위한 장치이지 보안이 아니다. 데이터 접근은 DB 권한이 막는다.
+- 사용자, 상품, 날짜처럼 여러 서비스가 쓰는 정의는 공통 모델로 빼서 여러 그룹에 붙인다.
+
+## 토큰 아끼기: 단계별 툴
+
+1. `search_semantic("지난주 지역별 매출")` → 관련 지표·차원·예시 최대 5개, 한 줄씩
+2. `describe(["revenue", "orders"])` → 고른 것만 상세 정보
+3. `query_metric(...)` 또는 `run_sql(...)` → 결과는 CSV, 행 수 상한
+
+## 운영
+
+- 서비스별 YAML을 git에 두고 PR로 리뷰한다. 서비스 담당자가 오너다.
+- 카탈로그와 YAML의 차이(없어진 컬럼, 설명 없는 새 컬럼, 파티션 컬럼 변경)를 주기적으로 검사한다.
+- 검증된 질의로 회귀 테스트를 돌린다. 지표 정의를 고쳤을 때 답이 바뀌는지 잡는다.
+- 시맨틱 정보에는 자격증명이 없으니 앞단이 들고 있어도 된다.
+
+## 외부 사례
+
+### 토스플레이스 데이터봇 '판다'
+
+- **방식**: LLM이 SQL을 직접 쓰는 에이전트. 테이블 탐색 → 실행 → 결과 검증 → 틀리면 스키마를 다시 보고 재시도하고, 필요하면 사용자에게 다시 묻는다.
+- **정확도는 데이터 정비로 올렸다.**
+  - 핵심 데이터를 표준 마트(SSOT)로 정리
+  - 이름 규칙: 테이블 `{mart_type}_{domain}_{subject}`, 컬럼 `{prefix}_{entity}_{attribute}_{suffix}`
+  - 모든 표준 마트 테이블·컬럼에 Description 작성
+  - 분석가가 용어·지표 정의를 정리
+- **토큰**: 처음에는 수천 개 테이블과 문서를 한 번에 참고해 토큰이 낭비됐다. 지금은 dbt tag로 관리되는 테이블만 manifest에서 후보로 가져와 점수로 순위를 매긴다.
+  - 최종 점수 = 유사도 × 계층 가중치
+  - 유사도: 테이블명 일치 +3, 설명 연관 +1
+  - 계층 가중치: SSOT ×4, 검증된 표준 마트 ×3, 도메인 마트 ×2, 원시 로그 ×1
+- **공개되지 않은 것**: 권한 방식("보안 등급에 따라 허용된 데이터 범위 내에서"라는 문장뿐), 쿼리 검증 규칙, 벡터 검색 사용 여부
+- **수치**: 분석 요청의 70%가 단순 추출, 개발 약 1개월, 일주일 만에 팀원 절반이 사용, 목표는 커버리지 90%·정확도 97%
+- **참고**: 토스애즈 구성원의 LinkedIn 글은 정확도를 단순 연결 약 20%, 테이블 문서화 약 50%, 시맨틱 레이어 약 80%로 설명한다. 측정 기준은 나와 있지 않다.
+
+### Snowflake: Semantic View와 Cortex Analyst
+
+- **위치**: `CREATE SEMANTIC VIEW`(또는 YAML)로 만드는 스키마 객체. RBAC 권한을 받는다.
+- **구성**: `TABLES`, `RELATIONSHIPS`, `FACTS`, `DIMENSIONS`, `METRICS`, 항목별 `SYNONYMS`. `PRIVATE`/`PUBLIC`으로 계산에만 쓰는 항목을 숨긴다.
+- **검증된 질의(VQR)**: "질문 + 검증된 SQL" 쌍을 `verified_queries`에 넣어 비슷한 질문에 재사용한다. SQL은 논리 이름으로 쓴다. 질의 이력을 보고 추가할 질의를 제안하는 기능도 있다.
+- **평가**: 검증된 질의를 평가셋으로 쓴다. 해당 질의를 뺀 임시 사본으로 돌려 외운 답이 아니라 생성 능력을 본다.
+
+### Databricks: Metric View와 Genie
+
+- **Metric view**: YAML로 지표와 차원을 정의해 Unity Catalog에 등록한다.
+  - 조인은 YAML에만 정의하고 질의할 때는 조인할 수 없다.
+  - 지표는 `MEASURE(total_revenue)`처럼 이름으로만 부르고 `SELECT *`는 막혀 있다. 위의 B 방식이다.
+- **Genie space (현재 이름 Genie Agent)**: 담당자가 공간을 만들고 다음을 붙인다.
+  - 쓸 테이블(문서상 최대 50개). 붙이지 않은 테이블은 지시문에 나와도 조회하지 않는다.
+  - 지시문, 예시 SQL, 로컬 메타데이터 보정
+  - Trusted asset: 검증된 파라미터 쿼리나 UC 함수. 이걸로 답하면 "Trusted"로 표시된다.
+- **권한**: Unity Catalog가 사용자 본인 권한으로 판단한다. row filter와 column mask도 적용되고, trusted asset 함수는 `EXECUTE` 권한이 필요하다.
+
+### 비교
+
+| | 토스플레이스 판다 | Snowflake | Databricks |
+|---|---|---|---|
+| 지식 저장 위치 | dbt manifest, 테이블·컬럼 설명, 용어 정의 | DB 객체 (semantic view) | UC metric view와 Genie space |
+| SQL 작성 | LLM | LLM (시맨틱 모델 기준) | LLM 또는 `MEASURE()` 컴파일 |
+| 범위 좁히기 | dbt tag 필터와 점수 순위 | semantic view 단위 | space에 붙인 테이블만 |
+| 정답 예시 | 미공개 | verified queries | 예시 SQL, trusted asset |
+| 권한 | 보안 등급 (미공개) | 역할 RBAC | UC 권한, row filter, mask |
+
+## 우리 설계에 가져온 점
+
+1. 서비스 그룹 하나를 Genie space 같은 단위로 둔다. 그룹마다 테이블 목록, 지표 정의, 검증된 질의를 YAML 하나로 묶는다.
+2. DDL은 Trino·Oracle 카탈로그에서 자동으로 읽고 사람은 설명·용어·지표만 쓴다.
+3. 판다처럼 검증된 마트를 우선하고 원시 로그는 뒤로 미뤄 후보를 먼저 좁힌다.
+4. 검증된 질의를 정답 예시이자 평가셋으로 쓴다 (Snowflake 방식).
+5. 권한은 시맨틱 레이어가 아니라 DB가 판단한다. 세 곳 모두 같다.
+6. Trino·Oracle에는 metric view가 없으니, YAML에 파티션 컬럼과 기본·최대 기간을 적어 두고 SQL을 만들거나 검사할 때 반드시 넣게 한다.
+
+## 정해야 할 것
+
+- 시맨틱 정의를 누가 쓰고 관리할지 (서비스 담당자, 데이터팀)
+- B 방식 엔진을 기존 도구(dbt Semantic Layer, Cube)로 할지 직접 만들지
+- 서비스 간 조인 질문을 허용할지
+
+## 참고
+
+- [토스플레이스 데이터봇 판다](https://toss.tech/article/da-assistant-panda)
+- [Snowflake CREATE SEMANTIC VIEW](https://docs.snowflake.com/en/sql-reference/sql/create-semantic-view), [semantic view YAML](https://docs.snowflake.com/en/user-guide/views-semantic/semantic-view-yaml-spec), [Verified Query Repository](https://docs.snowflake.com/en/user-guide/views-semantic/verified-query-repository), [Cortex Analyst evaluations](https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-analyst-evaluations)
+- [Databricks metric views](https://docs.databricks.com/aws/en/metric-views), [Genie 설정](https://docs.databricks.com/aws/genie/set-up), [Genie trusted assets](https://docs.databricks.com/genie/trusted-assets)

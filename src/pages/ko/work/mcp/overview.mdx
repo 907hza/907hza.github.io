@@ -10,7 +10,7 @@ subsectionOrder: 2
 
 LLM이 Trino와 Oracle에 쿼리를 제출할 때, 파티션이나 인덱스를 쓰지 않는 쿼리를 막고 사용자가 DB에 직접 접근하지 못하게 하는 구성을 공부하며 정리한 섹션입니다.
 
-> 2026년 12월 기준으로 각 저장소의 README·코드와 공식 문서, 기술 블로그를 읽고 정리했습니다. 서버를 직접 실행하거나 부하 시험을 하지는 않았으므로, 설정과 예제는 개발 환경에서 먼저 확인해야 합니다.
+> 2026년 12월 기준으로 각 저장소의 README·코드와 공식 문서, 기술 블로그를 읽고 정리했습니다. 설계 글(MCP 서버 4종~시맨틱 레이어)은 문서를 읽고 쓴 것이고, 로컬 구현 1~3은 노트북에 직접 구성해 45개 시나리오로 검증했습니다. 부하 시험은 하지 않았습니다.
 
 ## MCP란
 
@@ -74,3 +74,7 @@ LLM은 **툴 이름과 설명을 보고** 무엇을 쓸지 고른다. 그래서 
 - [여러 서비스가 함께 쓰는 구조](/ko/work/mcp/multi-service): 배포, 권한, 병목
 - [게이트웨이와 권한](/ko/work/mcp/gateway-permissions): 외부 사례(토스, Snowflake 등)와 최종 구성
 - [운영 설계](/ko/work/mcp/operations): 서비스별 주소, 동기화, 인증서, 토큰 낭비 줄이기
+- [시맨틱 레이어](/ko/work/mcp/semantic-layer): 자연어 질의를 위한 서비스별 시맨틱 모델, 토스플레이스·Snowflake·Databricks 사례
+- [로컬 구현 1: 구성과 테이블](/ko/work/mcp/prototype): docker compose, Trino·Oracle 설정, 시험 테이블, 시맨틱 YAML
+- [로컬 구현 2: 소스 코드](/ko/work/mcp/prototype-code): 게이트웨이 MCP 서버, 쿼리 검사, 실행기, 시험 코드 전체
+- [로컬 구현 3: 검증 결과](/ko/work/mcp/prototype-results): 45개 시나리오 결과, 실제 출력, 알게 된 점과 한계

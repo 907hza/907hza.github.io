@@ -1,0 +1,721 @@
+---
+layout: '@/layouts/Markdown.astro'
+title: '로컬 구현 1: 구성과 테이블'
+description: 'docker compose로 게이트웨이·실행기·Trino·Oracle을 띄우고 시험 테이블과 시맨틱 모델을 만든다'
+sidebarLabel: '로컬 구현 1: 구성·테이블'
+order: 7
+---
+
+
+지금까지 설계한 구성을 노트북(macOS, Apple Silicon, Docker)에 직접 만들어 검증했다. 이 글은 구성과 테이블, 설정을 다룬다. 소스는 [로컬 구현 2](/ko/work/mcp/prototype-code), 결과는 [로컬 구현 3](/ko/work/mcp/prototype-results)에 있다.
+
+> 2026-12-22에 만들고 시험했다. 버전: Trino 484, Oracle Database 23ai Free(`gvenzl/oracle-free:23-slim-faststart`), Python 3.12, MCP Python SDK 2.4.0.
+
+## 전체 구성
+
+```text
+사용자 LLM 앱 ──토큰──▶ 게이트웨이 127.0.0.1:18000
+                         /payment/mcp     (svc-payment 그룹)
+                         /settlement/mcp  (svc-settlement 그룹)
+                         /ad/mcp          (svc-ad 그룹)
+                          │  front + back 네트워크
+                          ▼  서비스 토큰 (mTLS 대신)
+                        실행기 :9000  ← back 네트워크만, 호스트에 포트 비공개
+                          ├─▶ Trino 484   (Hive 커넥터, 파일 메타스토어)
+                          └─▶ Oracle 23ai Free (FREEPDB1)
+```
+
+| 컴포넌트 | 하는 일 | 갖고 있는 비밀 |
+|---|---|---|
+| 게이트웨이 | 토큰 검증, 서비스별 입장(403), 시맨틱 검색·설명, SQL 생성, 쿼리 검사, 감사 로그, 호출 제한 | 토큰 검증 키, 실행기 서비스 토큰 |
+| 실행기 | 메타데이터 조회, 실행 계획, 실행(행 수 상한, 타임아웃) | DB 계정 |
+| Trino | 파티션 필터 필수, 스캔량·실행 시간 상한, 서비스 계정별 스키마 권한 | - |
+| Oracle | 읽기 전용 서비스 계정, 테이블별 GRANT | - |
+
+- 게이트웨이는 DB 접속 정보를 갖지 않는다. 메타데이터와 실행 계획도 실행기를 통해 받는다.
+- 실행기와 DB는 `internal: true` 네트워크에만 있어서 호스트에서 닿을 수 없다.
+
+## 시험 데이터
+
+### Trino (`hive` 카탈로그)
+
+| 테이블 | 행 수 | 파티션 | 용도 |
+|---|---|---|---|
+| `hive.payment.orders` | 60,000 | `dt` (최근 60일, 하루 1,000건) | 결제 주문 |
+| `hive.payment.users` | 5,000 | 없음 | 회원 차원 |
+| `hive.ad.campaign_spend` | 3,000 | `dt` | 다른 서비스(ad) 소유. payment 사용자는 볼 수 없어야 함 |
+
+### Oracle (`SETTLE` 스키마)
+
+| 테이블 | 행 수 | 파티션·인덱스 | 용도 |
+|---|---|---|---|
+| `SETTLEMENTS` | 144,000 | `settle_date` 월 단위 interval 파티션(25개), `merchant_id` 로컬 인덱스 | 정산 |
+| `MERCHANTS` | 500 | PK | 작은 테이블. 풀 스캔 허용 |
+| `PAYOUTS` | 200,000 | 파티션 없음, `payout_id` PK만 | 큰 테이블. 풀 스캔 거부 확인용 |
+| `INTERNAL_AUDIT` | 1 | - | 실행기 계정에 GRANT하지 않음. DB가 막는지 확인용 |
+
+테이블 소유 계정(`settle`)과 실행기 계정(`svc_settlement`)을 나누고, 실행기 계정에는 `SELECT`만 준다.
+
+```sql title="trino/init/init.sql"
+-- admin 계정으로 실행한다: scripts/init_trino.sh
+
+CREATE SCHEMA IF NOT EXISTS hive.payment;
+CREATE SCHEMA IF NOT EXISTS hive.ad;
+
+-- 회원: 작은 차원 테이블 (파티션 없음)
+CREATE TABLE IF NOT EXISTS hive.payment.users AS
+SELECT
+  u AS user_id,
+  element_at(ARRAY['organic', 'ad', 'referral'], 1 + u % 3) AS signup_channel,
+  date_add('day', -(u % 400), current_date) AS signup_date
+FROM UNNEST(sequence(1, 5000)) AS t(u);
+
+-- 주문: 최근 60일, 하루 1,000건, dt 파티션
+CREATE TABLE IF NOT EXISTS hive.payment.orders
+WITH (partitioned_by = ARRAY['dt'])
+AS
+SELECT
+  CAST(d * 1000 + n AS bigint) AS order_id,
+  CAST(1 + (d * 7919 + n * 31) % 5000 AS bigint) AS user_id,
+  element_at(ARRAY['서울', '경기', '부산', '대구', '광주'], 1 + n % 5) AS region,
+  CAST(1000 + (d * 13 + n * 97) % 50000 AS bigint) AS amount,
+  CASE WHEN n % 20 = 0 THEN 'REFUND' WHEN n % 10 = 0 THEN 'CANCEL' ELSE 'PAID' END AS status,
+  CAST(date_add('day', -d, current_date) AS varchar) AS dt
+FROM UNNEST(sequence(0, 59)) AS a(d)
+CROSS JOIN UNNEST(sequence(1, 1000)) AS b(n);
+
+-- 광고비: 다른 서비스(ad) 소유. payment 사용자는 볼 수 없어야 한다
+CREATE TABLE IF NOT EXISTS hive.ad.campaign_spend
+WITH (partitioned_by = ARRAY['dt'])
+AS
+SELECT
+  CAST(c AS bigint) AS campaign_id,
+  CAST(100 + (d * 17 + c * 7) % 900 AS bigint) AS spend,
+  CAST(date_add('day', -d, current_date) AS varchar) AS dt
+FROM UNNEST(sequence(0, 59)) AS a(d)
+CROSS JOIN UNNEST(sequence(1, 50)) AS b(c);
+```
+
+```sql title="oracle/init/01_schema.sql"
+-- SYSTEM 계정으로 FREEPDB1에 접속해 실행한다: scripts/init_oracle.sh
+WHENEVER SQLERROR EXIT SQL.SQLCODE
+
+-- 테이블 소유 계정과 실행기 전용 읽기 계정을 나눈다
+CREATE USER settle IDENTIFIED BY "settle_owner_pw" QUOTA UNLIMITED ON users;
+GRANT CREATE SESSION, CREATE TABLE TO settle;
+
+CREATE USER svc_settlement IDENTIFIED BY "svc_settlement_pw";
+GRANT CREATE SESSION TO svc_settlement;
+
+-- 정산: 월 단위 interval 파티션, merchant_id 로컬 인덱스
+CREATE TABLE settle.settlements (
+  settlement_id NUMBER       PRIMARY KEY,
+  merchant_id   NUMBER       NOT NULL,
+  settle_date   DATE         NOT NULL,
+  amount        NUMBER(12)   NOT NULL,
+  fee           NUMBER(10)   NOT NULL,
+  status        VARCHAR2(10) NOT NULL
+)
+PARTITION BY RANGE (settle_date)
+INTERVAL (NUMTOYMINTERVAL(1, 'MONTH'))
+(PARTITION p_init VALUES LESS THAN (DATE '2025-01-01'));
+
+CREATE INDEX settle.ix_settlements_merchant ON settle.settlements (merchant_id) LOCAL;
+
+-- 가맹점: 작은 테이블 (풀 스캔 허용)
+CREATE TABLE settle.merchants (
+  merchant_id   NUMBER        PRIMARY KEY,
+  merchant_name VARCHAR2(100) NOT NULL,
+  category      VARCHAR2(30)  NOT NULL
+);
+
+-- 지급: 파티션 없는 큰 테이블, payout_id만 인덱스
+CREATE TABLE settle.payouts (
+  payout_id   NUMBER     PRIMARY KEY,
+  merchant_id NUMBER     NOT NULL,
+  paid_at     DATE       NOT NULL,
+  amount      NUMBER(12) NOT NULL
+);
+
+-- 실행기에 권한을 주지 않는 테이블 (DB가 막는지 확인용)
+CREATE TABLE settle.internal_audit (
+  audit_id NUMBER PRIMARY KEY,
+  memo     VARCHAR2(200)
+);
+
+INSERT INTO settle.merchants
+SELECT level,
+       'merchant_' || level,
+       CASE MOD(level, 4) WHEN 0 THEN '음식' WHEN 1 THEN '패션' WHEN 2 THEN '여행' ELSE '생활' END
+FROM dual CONNECT BY level <= 500;
+
+-- 최근 약 24개월, 144,000건
+INSERT INTO settle.settlements
+SELECT level,
+       1 + MOD(level * 7, 500),
+       TRUNC(SYSDATE) - MOD(level, 720),
+       1000 + MOD(level * 97, 90000),
+       10 + MOD(level * 13, 900),
+       CASE WHEN MOD(level, 25) = 0 THEN 'HOLD' ELSE 'DONE' END
+FROM dual CONNECT BY level <= 144000;
+
+INSERT INTO settle.payouts
+SELECT level,
+       1 + MOD(level * 11, 500),
+       TRUNC(SYSDATE) - MOD(level, 365),
+       5000 + MOD(level * 31, 200000)
+FROM dual CONNECT BY level <= 200000;
+
+INSERT INTO settle.internal_audit VALUES (1, 'secret');
+COMMIT;
+
+BEGIN
+  DBMS_STATS.GATHER_SCHEMA_STATS('SETTLE');
+END;
+/
+
+GRANT SELECT ON settle.settlements TO svc_settlement;
+GRANT SELECT ON settle.merchants   TO svc_settlement;
+GRANT SELECT ON settle.payouts     TO svc_settlement;
+
+EXIT
+```
+
+## DB 쪽 마지막 방어선
+
+### Trino
+
+`hive.query-partition-filter-required=true`면 파티션 조건이 없는 쿼리를 엔진이 거부한다. admin 계정도 예외가 아니다.
+
+```properties title="trino/etc/catalog/hive.properties"
+connector.name=hive
+
+# 로컬 시험용: 파일 메타스토어 + 로컬 파일시스템
+hive.metastore=file
+hive.metastore.catalog.dir=local:///metastore
+fs.native-local.enabled=true
+local.location=/warehouse
+
+hive.storage-format=PARQUET
+
+# 마지막 방어선: 파티션 조건 없는 쿼리는 엔진이 거부
+hive.query-partition-filter-required=true
+```
+
+```properties title="trino/etc/config.properties"
+coordinator=true
+node-scheduler.include-coordinator=true
+http-server.http.port=8080
+discovery.uri=http://localhost:8080
+
+# 메모리가 작은 노트북용
+query.max-memory=1GB
+query.max-memory-per-node=512MB
+
+# 마지막 방어선: 게이트웨이 검사를 통과해도 엔진이 중단시킨다
+query.max-execution-time=60s
+query.max-scan-physical-bytes=2GB
+```
+
+서비스 계정마다 자기 스키마만 읽게 하고, 카탈로그 세션 속성은 admin만 바꿀 수 있게 한다. 그래야 `SET SESSION hive.query_partition_filter_required = false`로 끌 수 없다.
+
+```json title="trino/etc/rules.json"
+{
+  "catalogs": [
+    { "user": "admin", "catalog": ".*", "allow": "all" },
+    { "user": "svc_payment", "catalog": "hive", "allow": "read-only" },
+    { "user": "svc_ad", "catalog": "hive", "allow": "read-only" },
+    { "catalog": "system", "allow": "none" }
+  ],
+  "schemas": [
+    { "user": "admin", "schema": ".*", "owner": true },
+    { "user": "svc_payment", "schema": "payment", "owner": false },
+    { "user": "svc_ad", "schema": "ad", "owner": false }
+  ],
+  "tables": [
+    { "user": "admin", "privileges": ["SELECT", "INSERT", "DELETE", "UPDATE", "OWNERSHIP"] },
+    { "user": "svc_payment", "catalog": "hive", "schema": "payment", "privileges": ["SELECT"] },
+    { "user": "svc_ad", "catalog": "hive", "schema": "ad", "privileges": ["SELECT"] }
+  ],
+  "system_session_properties": [
+    { "user": "admin", "allow": true },
+    { "property": "query_max_execution_time", "allow": true }
+  ],
+  "catalog_session_properties": [
+    { "user": "admin", "allow": true },
+    { "allow": false }
+  ]
+}
+```
+
+```properties title="trino/etc/access-control.properties"
+access-control.name=file
+security.config-file=etc/rules.json
+```
+
+## docker compose
+
+```yaml title="docker-compose.yml"
+# 로컬 시험용 구성
+#   front 네트워크: 사용자 → 게이트웨이 (게이트웨이만 호스트에 포트 공개)
+#   back  네트워크: 게이트웨이 → 실행기 → Trino / Oracle (internal, 호스트에서 접근 불가)
+name: mcp-query-gateway
+
+services:
+  trino:
+    image: trinodb/trino:484
+    mem_limit: 1700m
+    volumes:
+      - ./trino/etc/config.properties:/etc/trino/config.properties:ro
+      - ./trino/etc/jvm.config:/etc/trino/jvm.config:ro
+      - ./trino/etc/node.properties:/etc/trino/node.properties:ro
+      - ./trino/etc/access-control.properties:/etc/trino/access-control.properties:ro
+      - ./trino/etc/rules.json:/etc/trino/rules.json:ro
+      - ./trino/etc/catalog:/etc/trino/catalog:ro
+      - ./trino/init:/init:ro
+      - trino-warehouse:/warehouse
+      - trino-metastore:/metastore
+    networks: [back]
+    healthcheck:
+      test: ["CMD-SHELL", "trino --user admin --execute 'SELECT 1' >/dev/null 2>&1"]
+      interval: 10s
+      retries: 30
+
+  oracle:
+    image: gvenzl/oracle-free:23-slim-faststart
+    mem_limit: 2g
+    environment:
+      ORACLE_PASSWORD: ${ORACLE_SYSTEM_PASSWORD:-system_local_pw}
+    volumes:
+      - ./oracle/init:/init:ro
+      - oracle-data:/opt/oracle/oradata
+    networks: [back]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 10s
+      retries: 60
+
+  executor:
+    build: .
+    command: ["uvicorn", "executor.app:app", "--host", "0.0.0.0", "--port", "9000"]
+    env_file: .env
+    volumes:
+      - ./executor:/app/executor:ro
+      - ./semantic:/app/semantic:ro
+    networks: [back]
+    # 포트를 공개하지 않는다. 게이트웨이만 back 네트워크로 접근한다
+    depends_on:
+      trino: { condition: service_healthy }
+      oracle: { condition: service_healthy }
+
+  gateway:
+    build: .
+    command: ["uvicorn", "gateway.app:app", "--host", "0.0.0.0", "--port", "8000"]
+    env_file: .env
+    environment:
+      EXECUTOR_URL: http://executor:9000
+    volumes:
+      - ./gateway:/app/gateway:ro
+      - ./semantic:/app/semantic:ro
+      - ./logs:/app/logs
+    ports:
+      - "127.0.0.1:18000:8000"
+    networks: [front, back]
+    depends_on: [executor]
+
+networks:
+  front: {}
+  back:
+    internal: true
+
+volumes:
+  trino-warehouse: {}
+  trino-metastore: {}
+  oracle-data: {}
+```
+
+```dockerfile title="Dockerfile"
+FROM python:3.12-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+# 소스는 docker-compose에서 마운트한다
+```
+
+```text title="requirements.txt"
+mcp==2.4.0
+uvicorn==0.58.0
+httpx==0.29.0
+pyjwt==2.15.1
+pyyaml==6.0.5
+sqlglot==30.41.0
+trino==0.341.0
+oracledb==26.2.0
+```
+
+```bash title=".env.example"
+# 로컬 시험용 값. 실제 환경에서는 Secret으로 주입한다.
+
+# 사내 IdP 대신 쓰는 토큰 서명 키 (실제로는 IdP의 공개키·JWKS로 검증)
+IDP_ISSUER=https://idp.local
+IDP_AUDIENCE=mcp-query-gateway
+IDP_SIGNING_KEY=local-idp-signing-key-change-me-0123456789
+
+# 게이트웨이 → 실행기 서비스 토큰 (mTLS 대신)
+EXECUTOR_SERVICE_TOKEN=local-executor-service-token-change-me
+
+# 실행기만 갖는 DB 접속 정보
+TRINO_HOST=trino
+TRINO_PORT=8080
+ORACLE_DSN=oracle:1521/FREEPDB1
+ORACLE_SVC_SETTLEMENT_USER=svc_settlement
+ORACLE_SVC_SETTLEMENT_PASSWORD=svc_settlement_pw
+```
+
+DB 초기화 스크립트:
+
+```bash title="scripts/init_trino.sh"
+#!/bin/sh
+# Trino 시험 데이터 생성 (admin 계정)
+set -e
+cd "$(dirname "$0")/.."
+# 명명 볼륨은 root 소유로 만들어지므로 trino 사용자에게 넘긴다
+docker compose exec -T -u root trino chown -R trino:trino /metastore /warehouse
+docker compose exec -T trino trino --user admin -f /init/init.sql
+```
+
+```bash title="scripts/init_oracle.sh"
+#!/bin/sh
+# Oracle 시험 스키마와 데이터 생성 (SYSTEM 계정)
+set -e
+cd "$(dirname "$0")/.."
+PW="${ORACLE_SYSTEM_PASSWORD:-system_local_pw}"
+docker compose exec -T oracle sqlplus -s "system/${PW}@localhost:1521/FREEPDB1" @/init/01_schema.sql
+```
+
+명명 볼륨은 root 소유로 만들어지는데 Trino는 `trino` 사용자로 돈다. 처음에 `Could not write database schema`로 실패해서 `chown`을 넣었다.
+
+## 시맨틱 모델 (서비스별 YAML)
+
+YAML에는 사람이 쓰는 뜻만 적는다. 컬럼 타입과 파티션 키는 카탈로그에서 읽는다.
+
+- `allowed_groups`: 이 서비스 주소에 들어올 수 있는 토큰 그룹
+- `rules`: 기본 기간, 최대 기간, 행 수 상한, Oracle 풀 스캔 기준 행 수, 최대 파티션 수
+- `tables`: 물리 이름, 계층(`ssot`, `mart`, `domain`, `raw`, 검색 가중치), 설명, 동의어, 파티션 컬럼, 컬럼 설명
+- `metrics`, `dimensions`, `joins`: SQL 생성에 쓴다
+- `verified_queries`: 검색 예시이자 회귀 테스트 정답
+
+```yaml title="semantic/payment.yaml"
+# 결제 서비스 시맨틱 모델
+# 컬럼 타입·파티션 키는 카탈로그에서 자동으로 읽는다. 여기에는 뜻만 적는다.
+service: payment
+engine: trino
+description: 결제 주문과 회원 데이터
+allowed_groups: [svc-payment]
+default_catalog: hive
+default_schema: payment
+
+rules:
+  default_period_days: 7     # 기간을 안 주면 최근 7일
+  max_period_days: 31        # 파티션 범위가 이보다 넓으면 거부
+  max_rows: 1000             # 결과 행 수 상한
+
+tables:
+  orders:
+    physical: hive.payment.orders
+    tier: ssot               # ssot > mart > domain > raw (검색 가중치)
+    description: 주문 1건당 1행. 결제 완료(PAID), 취소(CANCEL), 환불(REFUND) 상태 포함
+    synonyms: [주문, 결제, 거래]
+    partition: { column: dt, type: date_string }
+    columns:
+      order_id: 주문 ID
+      user_id: 주문한 회원 ID (users.user_id)
+      region: 주문 지역 (서울, 경기, 부산, 대구, 광주)
+      amount: 주문 금액(원)
+      status: 주문 상태 PAID / CANCEL / REFUND
+      dt: 주문일 YYYY-MM-DD (파티션)
+  users:
+    physical: hive.payment.users
+    tier: mart
+    description: 회원 1명당 1행. 가입 경로와 가입일
+    synonyms: [회원, 사용자, 고객]
+    columns:
+      user_id: 회원 ID
+      signup_channel: 가입 경로 organic / ad / referral
+      signup_date: 가입일
+
+joins:
+  - { left: orders.user_id, right: users.user_id, type: many_to_one }
+
+metrics:
+  revenue:
+    label: 매출
+    synonyms: [거래액, GMV, 결제금액, 매출액]
+    description: 결제 완료 주문 금액의 합
+    table: orders
+    expr: sum(orders.amount)
+    filter: orders.status = 'PAID'
+  order_count:
+    label: 주문 수
+    synonyms: [주문건수, 주문 건수, 결제 건수]
+    description: 결제 완료 주문 건수
+    table: orders
+    expr: count(*)
+    filter: orders.status = 'PAID'
+  refund_amount:
+    label: 환불액
+    synonyms: [환불 금액, 환불]
+    description: 환불된 주문 금액의 합
+    table: orders
+    expr: sum(orders.amount)
+    filter: orders.status = 'REFUND'
+  buyer_count:
+    label: 구매자 수
+    synonyms: [구매자, 결제자 수]
+    description: 결제 완료 주문이 있는 회원 수
+    table: orders
+    expr: count(DISTINCT orders.user_id)
+    filter: orders.status = 'PAID'
+
+dimensions:
+  region:     { label: 지역, synonyms: [권역, 지역별], table: orders, expr: orders.region }
+  day:        { label: 일자, synonyms: [일별, 날짜, 일], table: orders, expr: orders.dt }
+  signup_channel: { label: 가입 경로, synonyms: [유입 경로, 가입채널], table: users, expr: users.signup_channel }
+
+# 질문 + 검증된 SQL. 검색 예시이자 회귀 테스트 정답
+verified_queries:
+  - question: 지난주 지역별 매출
+    metric_call: { metric: revenue, group_by: [region] }
+    sql: |
+      SELECT orders.region AS region, sum(orders.amount) AS revenue
+      FROM hive.payment.orders AS orders
+      WHERE orders.dt BETWEEN '{start}' AND '{end}' AND orders.status = 'PAID'
+      GROUP BY orders.region
+  - question: 가입 경로별 구매자 수
+    metric_call: { metric: buyer_count, group_by: [signup_channel] }
+    sql: |
+      SELECT u.signup_channel AS signup_channel, count(DISTINCT o.user_id) AS buyer_count
+      FROM hive.payment.orders AS o
+      JOIN hive.payment.users AS u ON o.user_id = u.user_id
+      WHERE o.dt BETWEEN '{start}' AND '{end}' AND o.status = 'PAID'
+      GROUP BY u.signup_channel
+```
+
+```yaml title="semantic/settlement.yaml"
+# 정산 서비스 시맨틱 모델 (Oracle)
+service: settlement
+engine: oracle
+description: 가맹점 정산과 지급 데이터
+allowed_groups: [svc-settlement]
+default_schema: SETTLE
+
+rules:
+  default_period_days: 30
+  max_period_days: 92
+  max_rows: 1000
+  full_scan_row_limit: 50000   # 통계상 행 수가 이보다 많은 테이블은 풀 스캔 거부
+  max_partitions: 4            # 한 번에 읽을 수 있는 파티션 수
+
+tables:
+  settlements:
+    physical: SETTLE.SETTLEMENTS
+    tier: ssot
+    description: 정산 1건당 1행. 월 단위 파티션
+    synonyms: [정산, 정산금]
+    partition: { column: settle_date, type: date }
+    columns:
+      settlement_id: 정산 ID
+      merchant_id: 가맹점 ID (merchants.merchant_id)
+      settle_date: 정산일 (파티션 키)
+      amount: 정산 금액(원)
+      fee: 수수료(원)
+      status: DONE 완료 / HOLD 보류
+  merchants:
+    physical: SETTLE.MERCHANTS
+    tier: mart
+    description: 가맹점 1곳당 1행
+    synonyms: [가맹점, 상점, 업체]
+    columns:
+      merchant_id: 가맹점 ID
+      merchant_name: 가맹점 이름
+      category: 업종 (음식, 패션, 여행, 생활)
+  payouts:
+    physical: SETTLE.PAYOUTS
+    tier: raw
+    description: 지급 1건당 1행. 파티션 없음, payout_id로만 조회
+    synonyms: [지급, 송금]
+    columns:
+      payout_id: 지급 ID (인덱스)
+      merchant_id: 가맹점 ID
+      paid_at: 지급일
+      amount: 지급 금액(원)
+
+joins:
+  - { left: settlements.merchant_id, right: merchants.merchant_id, type: many_to_one }
+
+metrics:
+  settle_amount:
+    label: 정산액
+    synonyms: [정산 금액, 정산금]
+    description: 정산 완료 금액의 합
+    table: settlements
+    expr: SUM(settlements.amount)
+    filter: settlements.status = 'DONE'
+  fee_amount:
+    label: 수수료
+    synonyms: [수수료 수익, 수수료액]
+    description: 정산 완료 건의 수수료 합
+    table: settlements
+    expr: SUM(settlements.fee)
+    filter: settlements.status = 'DONE'
+  hold_count:
+    label: 보류 건수
+    synonyms: [정산 보류, 보류]
+    description: 보류 상태 정산 건수
+    table: settlements
+    expr: COUNT(*)
+    filter: settlements.status = 'HOLD'
+
+dimensions:
+  category: { label: 업종, synonyms: [카테고리, 업종별], table: merchants, expr: merchants.category }
+  merchant: { label: 가맹점, synonyms: [가맹점별, 상점별], table: merchants, expr: merchants.merchant_name }
+  month:    { label: 월, synonyms: [월별], table: settlements, expr: "TO_CHAR(settlements.settle_date, 'YYYY-MM')" }
+
+verified_queries:
+  - question: 업종별 정산액
+    metric_call: { metric: settle_amount, group_by: [category] }
+    sql: |
+      SELECT m.category AS category, SUM(s.amount) AS settle_amount
+      FROM SETTLE.SETTLEMENTS s
+      JOIN SETTLE.MERCHANTS m ON s.merchant_id = m.merchant_id
+      WHERE s.settle_date >= DATE '{start}' AND s.settle_date < DATE '{end_exclusive}'
+        AND s.status = 'DONE'
+      GROUP BY m.category
+```
+
+```yaml title="semantic/ad.yaml"
+# 광고 서비스 시맨틱 모델 (다른 그룹 소유 확인용)
+service: ad
+engine: trino
+description: 광고 캠페인 집행 데이터
+allowed_groups: [svc-ad]
+default_catalog: hive
+default_schema: ad
+
+rules:
+  default_period_days: 7
+  max_period_days: 31
+  max_rows: 1000
+
+tables:
+  campaign_spend:
+    physical: hive.ad.campaign_spend
+    tier: ssot
+    description: 캠페인별 일 광고비
+    synonyms: [광고비, 캠페인]
+    partition: { column: dt, type: date_string }
+    columns:
+      campaign_id: 캠페인 ID
+      spend: 광고비(원)
+      dt: 집행일 YYYY-MM-DD (파티션)
+
+metrics:
+  ad_spend:
+    label: 광고비
+    synonyms: [광고 집행액, 마케팅 비용]
+    description: 광고비 합
+    table: campaign_spend
+    expr: sum(campaign_spend.spend)
+
+dimensions:
+  campaign: { label: 캠페인, synonyms: [캠페인별], table: campaign_spend, expr: campaign_spend.campaign_id }
+  day:      { label: 일자, synonyms: [일별], table: campaign_spend, expr: campaign_spend.dt }
+```
+
+실행기 쪽 서비스별 DB 계정 설정:
+
+```yaml title="executor/services.yaml"
+# 실행기가 서비스별로 쓰는 DB 계정. 비밀번호는 환경변수에서 읽는다.
+payment:
+  engine: trino
+  user: svc_payment
+  catalog: hive
+  schema: payment
+ad:
+  engine: trino
+  user: svc_ad
+  catalog: hive
+  schema: ad
+settlement:
+  engine: oracle
+  user_env: ORACLE_SVC_SETTLEMENT_USER
+  password_env: ORACLE_SVC_SETTLEMENT_PASSWORD
+```
+
+## 실행
+
+````markdown title="README.md"
+# mcp-query-gateway
+
+LLM이 자연어로 Trino·Oracle을 조회하도록 하는 MCP 게이트웨이의 로컬 시험 구성입니다.
+
+- **앞단 게이트웨이(MCP 서버)**: 로그인 토큰 확인, 서비스별 주소, 시맨틱 검색, SQL 생성, 파티션·인덱스 검사, 감사 로그, 호출 제한을 맡습니다.
+- **뒷단 실행기**: DB 접속 정보를 가진 유일한 컴포넌트입니다. 호스트에 포트를 공개하지 않고 게이트웨이의 서비스 토큰만 받습니다.
+- **DB**: 마지막 방어선입니다. Trino는 파티션 필터 필수 설정과 파일 기반 권한, Oracle은 읽기 전용 계정과 GRANT로 막습니다.
+
+```text
+사용자 LLM 앱 ──토큰──▶ 게이트웨이 :18000  /payment/mcp  /settlement/mcp  /ad/mcp
+                          │  (front + back 네트워크)
+                          ▼  서비스 토큰
+                        실행기 :9000 (back 네트워크만, 포트 비공개)
+                          ├─▶ Trino 484 (Hive, 파일 메타스토어)
+                          └─▶ Oracle 23ai Free
+```
+
+## 실행
+
+```bash
+cp .env.example .env
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt pytest
+docker compose up -d --build
+./scripts/init_trino.sh     # hive.payment.orders(60일 파티션), users, hive.ad.campaign_spend
+./scripts/init_oracle.sh    # SETTLE.SETTLEMENTS(월 파티션), MERCHANTS, PAYOUTS(20만 행)
+.venv/bin/pytest -q         # 45개 시나리오
+```
+
+회귀 테스트와 YAML·카탈로그 차이 검사:
+
+```bash
+docker compose exec gateway python -m gateway.evaluate
+docker compose exec gateway python -m gateway.drift
+```
+
+## LLM 앱에 연결
+
+토큰을 발급해 MCP 클라이언트에 헤더로 넣습니다. 예: Claude Code
+
+```bash
+TOKEN=$(.venv/bin/python scripts/issue_token.py alice svc-payment)
+claude mcp add --transport http payment http://127.0.0.1:18000/payment/mcp \
+  --header "Authorization: Bearer $TOKEN"
+```
+
+## 폴더
+
+| 경로 | 내용 |
+| --- | --- |
+| `gateway/` | 게이트웨이: `app.py`(MCP 서버), `auth.py`, `semantic.py`, `guard.py`, `audit.py`, `executor_client.py`, `evaluate.py`, `drift.py` |
+| `executor/` | 실행기: `app.py`, `services.yaml`(서비스별 DB 계정) |
+| `semantic/` | 서비스별 시맨틱 모델 YAML |
+| `trino/`, `oracle/` | DB 설정과 시험 데이터 |
+| `tests/` | 전체 구성 대상 시험 |
+
+## 로컬 시험용으로 단순화한 것
+
+- IdP 대신 HS256 공유 키로 토큰을 만듭니다. 실제로는 IdP의 JWKS로 검증합니다.
+- mTLS 대신 내부 네트워크와 서비스 토큰을 씁니다.
+- 호출 제한은 프로세스 메모리에 있습니다. 복제본이 여러 개면 공유 저장소가 필요합니다.
+- 시맨틱 검색은 키워드·동의어 점수만 씁니다(임베딩 없음).
+- DB에는 사용자별 권한이 아니라 서비스 계정으로 접속하고, 사용자 이름은 Trino client tag와 Oracle `CLIENT_IDENTIFIER`로만 남깁니다.
+- Trino 검사는 Hive 커넥터의 `EXPLAIN (TYPE IO)` 출력으로 만들었습니다. Iceberg 등은 시험하지 않았습니다.
+````

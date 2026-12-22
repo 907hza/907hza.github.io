@@ -1,0 +1,1613 @@
+---
+layout: '@/layouts/Markdown.astro'
+title: '로컬 구현 2: 소스 코드'
+description: '게이트웨이 MCP 서버, 쿼리 검사, 시맨틱 모델, 실행기, 시험 코드 전체'
+sidebarLabel: '로컬 구현 2: 소스'
+order: 8
+---
+
+
+[로컬 구현 1](/ko/work/mcp/prototype)의 구성에서 돌아가는 소스 전체다. 게이트웨이와 실행기를 합쳐 약 1,000줄이다.
+
+## 파일 구성
+
+| 파일 | 역할 |
+|---|---|
+| `gateway/app.py` | 서비스마다 MCP 서버를 만들고 `/서비스/mcp`에 붙인다. 툴 4개 |
+| `gateway/auth.py` | JWT 검증, 서비스 주소별 403, 툴 안에서 그룹 재확인 |
+| `gateway/semantic.py` | YAML 읽기, 검색 점수, 기간 처리, SQL 생성, 설명 |
+| `gateway/guard.py` | SELECT만 허용, 등록된 테이블만 허용, 실행 계획 검사 |
+| `gateway/executor_client.py` | 실행기 호출, 메타데이터 TTL 캐시 |
+| `gateway/audit.py` | 감사 로그(JSON Lines), 사용자별 분당 호출 제한 |
+| `gateway/evaluate.py` | 검증된 질의 SQL과 생성 SQL의 결과 비교 |
+| `gateway/drift.py` | YAML과 카탈로그의 차이 검사 |
+| `executor/app.py` | 메타데이터·실행 계획·실행 API. DB 계정은 여기에만 |
+
+## 툴 4개
+
+| 툴 | 입력 | 하는 일 |
+|---|---|---|
+| `search_semantic` | 질문 | 관련 지표·차원·테이블·예시 최대 5개를 한 줄씩 |
+| `describe` | 이름 목록 | 지표 정의, 테이블 컬럼 타입(카탈로그) + 설명(YAML) |
+| `query_metric` | 지표, 차원, 기간 | 게이트웨이가 SQL 생성 → 검사 → 실행 |
+| `run_sql` | SQL | 검사 → 실행. 실패하면 고칠 수 있는 한 줄 힌트 |
+
+## 요청 하나가 지나가는 길
+
+```text
+1. ServiceGate   토큰 서명이 맞는데 그룹이 주소의 서비스와 다르면 403
+2. SDK 인증      토큰이 없거나 틀리면 401 (JwtVerifier)
+3. 툴 시작       current_user: 토큰에서 사용자·그룹을 다시 읽음 (LLM 인자는 안 믿음)
+                 호출 제한: 사용자당 분당 60회
+4. guard         sqlglot으로 SELECT 한 문장인지, 등록된 테이블인지
+                 실행기 /explain → Trino EXPLAIN (TYPE IO) / Oracle EXPLAIN PLAN
+                 파티션 조건·범위, 파티션 전체 스캔, 큰 테이블 풀 스캔 판정
+5. 실행기 /execute  서비스 계정으로 실행, 행 수 상한, 타임아웃, 사용자 이름 전달
+6. 감사 로그     사용자, 그룹, 서비스, 툴, SQL, 판정, 행 수, 검사 메모, 시간
+7. 응답          "N행" + CSV + 검사 메모 + SQL
+```
+
+## 게이트웨이
+
+```python title="gateway/app.py"
+"""앞단 게이트웨이 MCP 서버.
+
+서비스마다 주소를 따로 둔다:  /payment/mcp, /settlement/mcp, /ad/mcp
+같은 코드로 서비스별 MCP 서버를 만들고, 각 서버는 그 서비스의 시맨틱 모델만 본다.
+
+툴 (LLM이 쓰는 순서)
+  1. search_semantic  질문과 관련된 지표·차원·테이블·예시 몇 개만
+  2. describe         고른 것의 상세 (컬럼 타입·파티션은 카탈로그에서)
+  3. query_metric     지표·차원·기간 → SQL은 게이트웨이가 생성 (권장)
+  4. run_sql          직접 쓴 SQL → 검사 통과 시에만 실행
+"""
+
+import contextlib
+import csv
+import io
+import time
+
+from mcp.server.auth.settings import AuthSettings
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse
+from starlette.routing import Mount, Route
+
+from gateway import audit, config
+from gateway.auth import JwtVerifier, ServiceGate, current_user
+from gateway.executor_client import ExecutorClient, ExecutorError
+from gateway.guard import Rejected, check
+from gateway.semantic import Model, SemanticError, load_models
+
+MODELS = load_models(config.SEMANTIC_DIR)
+EXECUTOR = ExecutorClient()
+
+
+def to_csv(result: dict) -> str:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(result["columns"])
+    writer.writerows(result["rows"])
+    return buf.getvalue().strip()
+
+
+def build_server(model: Model) -> MCPServer:
+    mcp = MCPServer(
+        name=f"{model.service}-data",
+        instructions=(
+            f"{model.description}. 먼저 search_semantic으로 지표를 찾고, "
+            "가능하면 query_metric을 쓰세요. run_sql은 query_metric으로 안 될 때만 씁니다."
+        ),
+        token_verifier=JwtVerifier(),
+        auth=AuthSettings(
+            issuer_url=config.IDP_ISSUER,
+            resource_server_url=f"{config.PUBLIC_URL}/{model.service}/mcp",
+            validate_token_resource=False,  # audience는 JwtVerifier가 검사한다
+        ),
+    )
+    max_rows_cap = model.rules.get("max_rows", 1000)
+
+    def begin(tool: str):
+        user = current_user(model.allowed_groups)
+        if not audit.limiter.allow(user.sub):
+            audit.write(user=user.sub, service=model.service, tool=tool, verdict="rate_limited")
+            raise ToolError("호출이 너무 많습니다. 1분 뒤에 다시 시도하세요")
+        return user
+
+    async def run_checked(user, tool: str, sql: str, limit: int, extra: dict) -> str:
+        started = time.monotonic()
+        limit = max(1, min(limit, max_rows_cap))
+        record = dict(user=user.sub, groups=list(user.groups), service=model.service, tool=tool, sql=sql, **extra)
+        try:
+            notes = await check(sql, model, EXECUTOR)
+        except Rejected as e:
+            audit.write(**record, verdict="rejected", reason=str(e))
+            raise ToolError(f"거부: {e}")
+        except ExecutorError as e:
+            audit.write(**record, verdict="rejected", reason=f"plan: {e}")
+            raise ToolError(f"실행 계획을 만들 수 없습니다: {e}")
+        try:
+            result = await EXECUTOR.execute(model.service, sql, limit, end_user=user.sub)
+        except ExecutorError as e:
+            audit.write(**record, verdict="db_error", reason=str(e))
+            raise ToolError(f"DB 오류: {e}")
+        elapsed = int((time.monotonic() - started) * 1000)
+        audit.write(**record, verdict="ok", rows=len(result["rows"]), truncated=result["truncated"],
+                    checks=notes, elapsed_ms=elapsed)
+        head = f"{len(result['rows'])}행"
+        if result["truncated"]:
+            head += f" (최대 {limit}행에서 잘림. 집계하거나 기간을 줄이세요)"
+        return f"{head}\n{to_csv(result)}\n\n검사: {'; '.join(notes) or '통과'}\nSQL:\n{sql}"
+
+    @mcp.tool()
+    async def search_semantic(question: str) -> str:
+        """질문과 관련된 지표(metric)·차원(dimension)·테이블·예시를 최대 5개 찾는다."""
+        user = begin("search_semantic")
+        hits = model.search(question)
+        audit.write(user=user.sub, service=model.service, tool="search_semantic", question=question,
+                    hits=[h.name for h in hits])
+        if not hits:
+            return ("관련 항목이 없습니다. 지표: " + ", ".join(model.metrics)
+                    + " / 테이블: " + ", ".join(model.tables))
+        return "\n".join(h.line for h in hits)
+
+    @mcp.tool()
+    async def describe(names: list[str]) -> str:
+        """지표·차원·테이블 이름을 받아 정의를 돌려준다. 테이블은 컬럼 타입과 파티션 키 포함."""
+        user = begin("describe")
+        out = []
+        for name in names[:5]:
+            if name in model.metrics:
+                out.append(model.describe_metric(name))
+            elif name in model.dimensions:
+                out.append(model.describe_dimension(name))
+            elif name in model.tables:
+                meta = await EXECUTOR.metadata(model.service, model.physical(name))
+                out.append(model.describe_table(name, meta))
+            else:
+                out.append(f"{name}: 없음")
+        audit.write(user=user.sub, service=model.service, tool="describe", names=names)
+        return "\n\n".join(out)
+
+    @mcp.tool()
+    async def query_metric(metric: str, group_by: list[str] | None = None, start_date: str | None = None,
+                           end_date: str | None = None, limit: int = config.DEFAULT_RESULT_ROWS) -> str:
+        """정의된 지표를 차원별로 집계한다. SQL은 게이트웨이가 만든다.
+        기간(YYYY-MM-DD, 양 끝 포함)을 생략하면 기본 기간을 쓴다."""
+        user = begin("query_metric")
+        group_by = group_by or []
+        try:
+            start_d, end_d = model.resolve_period(start_date, end_date)
+            sql = model.compile_metric(metric, group_by, start_d, end_d)
+        except SemanticError as e:
+            audit.write(user=user.sub, service=model.service, tool="query_metric", verdict="rejected",
+                        reason=str(e), metric=metric, group_by=group_by)
+            raise ToolError(str(e))
+        text = await run_checked(user, "query_metric", sql, limit,
+                                 {"metric": metric, "group_by": group_by})
+        return f"기간 {start_d}~{end_d} · " + text
+
+    @mcp.tool()
+    async def run_sql(sql: str, limit: int = config.DEFAULT_RESULT_ROWS) -> str:
+        """SELECT 한 문장을 검사한 뒤 실행한다. 파티션 조건이 없거나 범위가 넓으면 거부된다."""
+        user = begin("run_sql")
+        return await run_checked(user, "run_sql", sql.strip().rstrip(";"), limit, {})
+
+    return mcp
+
+
+SERVERS = {name: build_server(model) for name, model in MODELS.items()}
+
+
+@contextlib.asynccontextmanager
+async def lifespan(_app):
+    async with contextlib.AsyncExitStack() as stack:
+        for server in SERVERS.values():
+            await stack.enter_async_context(server.session_manager.run())
+        yield
+
+
+def _deny_logger(sub, service):
+    audit.write(user=sub, service=service, verdict="forbidden")
+
+
+async def health(_):
+    return JSONResponse({"ok": True, "services": list(SERVERS)})
+
+
+routes = [Route("/health", health)]
+for name, server in SERVERS.items():
+    inner = server.streamable_http_app(streamable_http_path="/mcp", stateless_http=True,
+                                       json_response=True, host="0.0.0.0")
+    routes.append(Mount(f"/{name}", app=ServiceGate(inner, name, MODELS[name].allowed_groups, _deny_logger)))
+
+app = Starlette(routes=routes, lifespan=lifespan)
+```
+
+```python title="gateway/auth.py"
+"""로그인 토큰 검증과 서비스별 입장 제어.
+
+- 토큰은 사내 IdP가 발급한 JWT라고 가정한다. 로컬에서는 HS256 공유 키로 대신한다.
+  실제 환경에서는 IdP의 JWKS(공개키)로 RS256/ES256 서명을 검증한다.
+- 주소(/payment/mcp)는 어떤 서비스의 툴을 쓰는지만 정한다.
+  들어올 수 있는지는 토큰의 groups로 판단한다.
+"""
+
+import json
+from dataclasses import dataclass
+
+import jwt
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.auth.provider import AccessToken
+from mcp.server.mcpserver.exceptions import ToolError
+
+from gateway import config
+
+
+def decode(token: str) -> dict:
+    return jwt.decode(
+        token,
+        config.IDP_SIGNING_KEY,
+        algorithms=["HS256"],
+        audience=config.IDP_AUDIENCE,
+        issuer=config.IDP_ISSUER,
+        options={"require": ["exp", "sub", "iss", "aud"]},
+    )
+
+
+class JwtVerifier:
+    """MCP SDK의 TokenVerifier. 실패하면 None을 돌려 401이 나간다."""
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        try:
+            claims = decode(token)
+        except jwt.PyJWTError:
+            return None
+        return AccessToken(
+            token=token,
+            client_id=claims.get("azp", "mcp-client"),
+            scopes=[],
+            expires_at=claims["exp"],
+            subject=claims["sub"],
+            claims=claims,
+        )
+
+
+@dataclass(frozen=True)
+class User:
+    sub: str
+    groups: tuple[str, ...]
+
+
+def current_user(allowed_groups: list[str]) -> User:
+    """툴 안에서 한 번 더 확인한다. 사용자 정보는 LLM이 넘긴 인자가 아니라 토큰에서만 읽는다."""
+    token = get_access_token()
+    if token is None or not token.claims:
+        raise ToolError("인증 정보가 없습니다")
+    groups = tuple(token.claims.get("groups", []))
+    if not set(groups) & set(allowed_groups):
+        raise ToolError("이 서비스에 대한 권한이 없습니다")
+    return User(sub=token.subject or "unknown", groups=groups)
+
+
+class ServiceGate:
+    """서비스 주소 앞에 두는 ASGI 미들웨어.
+
+    서명이 유효한 토큰인데 그룹이 맞지 않으면 403으로 막는다.
+    토큰이 없거나 틀리면 그대로 넘겨서 SDK가 401을 돌려주게 한다.
+    """
+
+    def __init__(self, app, service: str, allowed_groups: list[str], on_deny=None):
+        self.app = app
+        self.service = service
+        self.allowed = set(allowed_groups)
+        self.on_deny = on_deny
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            auth = dict(scope.get("headers", [])).get(b"authorization", b"").decode()
+            if auth.lower().startswith("bearer "):
+                try:
+                    claims = decode(auth[7:])
+                except jwt.PyJWTError:
+                    claims = None
+                if claims is not None and not self.allowed & set(claims.get("groups", [])):
+                    if self.on_deny:
+                        self.on_deny(claims.get("sub"), self.service)
+                    body = json.dumps({"error": "forbidden",
+                                       "detail": f"{self.service} 서비스에 대한 권한이 없습니다"}).encode()
+                    await send({"type": "http.response.start", "status": 403,
+                                "headers": [(b"content-type", b"application/json")]})
+                    await send({"type": "http.response.body", "body": body})
+                    return
+        await self.app(scope, receive, send)
+```
+
+```python title="gateway/semantic.py"
+"""시맨틱 모델: 서비스별 YAML을 읽어 검색, 설명, SQL 생성을 한다.
+
+YAML에는 사람이 쓰는 뜻(설명, 지표, 차원, 동의어, 조인, 검증된 질의)만 있다.
+컬럼 타입과 파티션 키는 카탈로그에서 읽는다(describe, drift 검사).
+"""
+
+import re
+from dataclasses import dataclass
+from datetime import date, timedelta
+from pathlib import Path
+
+import yaml
+
+TIER_WEIGHT = {"ssot": 4, "mart": 3, "domain": 2, "raw": 1}
+
+
+class SemanticError(Exception):
+    pass
+
+
+@dataclass
+class Hit:
+    score: float
+    kind: str
+    name: str
+    line: str
+
+
+def _bigrams(text: str) -> set[str]:
+    s = re.sub(r"\s+", "", text.lower())
+    return {s[i:i + 2] for i in range(len(s) - 1)}
+
+
+class Model:
+    def __init__(self, raw: dict):
+        self.raw = raw
+        self.service: str = raw["service"]
+        self.engine: str = raw["engine"]
+        self.description: str = raw.get("description", "")
+        self.allowed_groups: list[str] = raw["allowed_groups"]
+        self.rules: dict = raw.get("rules", {})
+        self.tables: dict = raw.get("tables", {})
+        self.metrics: dict = raw.get("metrics", {})
+        self.dimensions: dict = raw.get("dimensions", {})
+        self.joins: list = raw.get("joins", [])
+        self.verified: list = raw.get("verified_queries", [])
+        self.default_catalog = raw.get("default_catalog")
+        self.default_schema = raw.get("default_schema")
+
+    # ---------- 이름 정규화 ----------
+
+    def physical(self, table: str) -> str:
+        p = self.tables[table]["physical"]
+        return p.upper() if self.engine == "oracle" else p.lower()
+
+    def allowed_physical(self) -> dict[str, str]:
+        """물리 이름 → 논리 이름"""
+        return {self.physical(t): t for t in self.tables}
+
+    def logical_for(self, physical: str) -> str | None:
+        return self.allowed_physical().get(physical)
+
+    # ---------- 검색 ----------
+
+    def search(self, question: str, k: int = 5) -> list[Hit]:
+        """토스플레이스 판다처럼 (이름·설명 일치 점수) × (계층 가중치)로 순위를 매긴다.
+        임베딩 검색은 넣지 않았다. 동의어와 검증된 질의로 보완한다."""
+        q = question.lower()
+        hits: list[Hit] = []
+
+        def name_score(names: list[str], description: str) -> float:
+            score = 0.0
+            for n in names:
+                if n and n.lower() in q:
+                    score += 3
+            for word in re.findall(r"[\w가-힣]{2,}", description.lower()):
+                if word in q:
+                    score += 1
+            return score
+
+        for name, t in self.tables.items():
+            s = name_score([name, *t.get("synonyms", [])], t.get("description", ""))
+            if s:
+                hits.append(Hit(s * TIER_WEIGHT.get(t.get("tier", "raw"), 1), "table", name,
+                                f"table {name}: {t.get('description', '')}"))
+        for name, m in self.metrics.items():
+            s = name_score([name, m.get("label", ""), *m.get("synonyms", [])], m.get("description", ""))
+            if s:
+                hits.append(Hit(s * TIER_WEIGHT["ssot"], "metric", name,
+                                f"metric {name} ({m.get('label', '')}): {m.get('description', '')}"))
+        for name, d in self.dimensions.items():
+            s = name_score([name, d.get("label", ""), *d.get("synonyms", [])], "")
+            if s:
+                hits.append(Hit(s * TIER_WEIGHT["mart"], "dimension", name,
+                                f"dimension {name} ({d.get('label', '')})"))
+        qb = _bigrams(question)
+        for v in self.verified:
+            vb = _bigrams(v["question"])
+            sim = len(qb & vb) / max(1, len(qb | vb))
+            if sim >= 0.3:
+                call = v.get("metric_call", {})
+                hits.append(Hit(sim * 20, "example", v["question"],
+                                f"example \"{v['question']}\" → query_metric(metric={call.get('metric')}, "
+                                f"group_by={call.get('group_by', [])})"))
+        hits.sort(key=lambda h: -h.score)
+        return hits[:k]
+
+    # ---------- 기간 ----------
+
+    def resolve_period(self, start: str | None, end: str | None) -> tuple[date, date]:
+        try:
+            end_d = date.fromisoformat(end) if end else date.today() - timedelta(days=1)
+            start_d = date.fromisoformat(start) if start else \
+                end_d - timedelta(days=self.rules.get("default_period_days", 7) - 1)
+        except ValueError:
+            raise SemanticError("날짜는 YYYY-MM-DD 형식으로 주세요")
+        if start_d > end_d:
+            raise SemanticError("start_date가 end_date보다 늦습니다")
+        days = (end_d - start_d).days + 1
+        limit = self.rules.get("max_period_days", 31)
+        if days > limit:
+            raise SemanticError(f"기간이 {days}일입니다. 최대 {limit}일까지 조회할 수 있습니다")
+        return start_d, end_d
+
+    def period_condition(self, table: str, start_d: date, end_d: date) -> str | None:
+        part = self.tables[table].get("partition")
+        if not part:
+            return None
+        col = f"{table}.{part['column']}"
+        if part["type"] == "date_string":
+            return f"{col} BETWEEN '{start_d.isoformat()}' AND '{end_d.isoformat()}'"
+        if part["type"] == "date":
+            end_ex = end_d + timedelta(days=1)
+            return f"{col} >= DATE '{start_d.isoformat()}' AND {col} < DATE '{end_ex.isoformat()}'"
+        raise SemanticError(f"지원하지 않는 파티션 타입: {part['type']}")
+
+    # ---------- SQL 생성 ----------
+
+    def _table_ref(self, table: str) -> str:
+        # Oracle은 테이블 별칭에 AS를 쓰지 않는다
+        sep = " " if self.engine == "oracle" else " AS "
+        return f"{self.tables[table]['physical']}{sep}{table}"
+
+    def _join_clause(self, base: str, other: str) -> str:
+        for j in self.joins:
+            lt, rt = j["left"].split(".")[0], j["right"].split(".")[0]
+            if {lt, rt} == {base, other}:
+                return f"JOIN {self._table_ref(other)} ON {j['left']} = {j['right']}"
+        raise SemanticError(f"{base}와 {other}의 조인 관계가 정의되어 있지 않습니다")
+
+    def compile_metric(self, metric: str, group_by: list[str], start_d: date, end_d: date) -> str:
+        if metric not in self.metrics:
+            raise SemanticError(f"알 수 없는 지표 {metric}. 사용 가능: {', '.join(self.metrics)}")
+        unknown = [g for g in group_by if g not in self.dimensions]
+        if unknown:
+            raise SemanticError(f"알 수 없는 차원 {', '.join(unknown)}. 사용 가능: {', '.join(self.dimensions)}")
+        m = self.metrics[metric]
+        base = m["table"]
+        dims = [(g, self.dimensions[g]) for g in group_by]
+
+        tables = [base] + [d["table"] for _, d in dims if d["table"] != base]
+        tables = list(dict.fromkeys(tables))
+        from_sql = [f"FROM {self._table_ref(base)}"] + [self._join_clause(base, t) for t in tables[1:]]
+
+        where = [c for c in (self.period_condition(t, start_d, end_d) for t in tables) if c]
+        if m.get("filter"):
+            where.append(m["filter"])
+        if not any(self.tables[t].get("partition") for t in tables):
+            raise SemanticError(f"{metric}에 기간 조건을 걸 파티션 컬럼이 없습니다")
+
+        select = [f"{d['expr']} AS {g}" for g, d in dims] + [f"{m['expr']} AS {metric}"]
+        sql = ["SELECT " + ", ".join(select), *from_sql, "WHERE " + " AND ".join(where)]
+        if dims:
+            sql.append("GROUP BY " + ", ".join(d["expr"] for _, d in dims))
+            sql.append(f"ORDER BY {metric} DESC")
+        return "\n".join(sql)
+
+    # ---------- 설명 ----------
+
+    def describe_metric(self, name: str) -> str:
+        m = self.metrics[name]
+        return (f"metric {name} ({m.get('label', '')}): {m.get('description', '')}\n"
+                f"  계산: {m['expr']}" + (f" WHERE {m['filter']}" if m.get("filter") else "") + "\n"
+                f"  group_by 가능: {', '.join(self.dimensions)}")
+
+    def describe_dimension(self, name: str) -> str:
+        d = self.dimensions[name]
+        return f"dimension {name} ({d.get('label', '')}): {d['expr']}"
+
+    def describe_table(self, name: str, meta: dict) -> str:
+        t = self.tables[name]
+        docs = t.get("columns", {})
+        lines = [f"table {name} = {t['physical']}: {t.get('description', '')}"]
+        pkeys = meta.get("partition_keys", [])
+        if pkeys:
+            lines.append(f"  파티션: {', '.join(pkeys)} (조건 필수)")
+        if meta.get("indexes"):
+            idx = "; ".join(f"{n}({', '.join(c)})" for n, c in meta["indexes"].items())
+            lines.append(f"  인덱스: {idx}")
+        if meta.get("num_rows") is not None:
+            lines.append(f"  행 수(통계): {meta['num_rows']}")
+        for c in meta.get("columns", []):
+            lines.append(f"  - {c['name']} {c['type']}: {docs.get(c['name'], '(설명 없음)')}")
+        joins = [f"{j['left']} = {j['right']}" for j in self.joins
+                 if name in (j["left"].split(".")[0], j["right"].split(".")[0])]
+        if joins:
+            lines.append(f"  조인: {'; '.join(joins)}")
+        return "\n".join(lines)
+
+
+def load_models(directory: Path) -> dict[str, Model]:
+    models = {}
+    for path in sorted(directory.glob("*.yaml")):
+        model = Model(yaml.safe_load(path.read_text(encoding="utf-8")))
+        models[model.service] = model
+    return models
+```
+
+### 쿼리 검사
+
+Trino는 `EXPLAIN (TYPE IO, FORMAT JSON)`의 `inputTableColumnInfos[].constraint.columnConstraints`를 본다. Hive 커넥터는 조건을 실제 파티션 값으로 풀어서 보여 준다. 그래서 `substr(dt, 1, 7) = '2026-12'` 같은 함수 조건도 날짜 목록으로 나오고, `dt > '2000-01-01'`은 있는 파티션 전체(60일)로 나온다. 이 범위의 일수를 세서 최대 기간과 비교한다.
+
+Oracle은 `EXPLAIN PLAN` 결과에서 다음을 본다.
+- `PARTITION RANGE ALL`: 파티션 전체 스캔이면 거부
+- `PARTITION_START`~`PARTITION_STOP`: 읽는 파티션 수가 상한을 넘으면 거부. interval 파티션은 끝이 `1048575`로 나오므로 실제 파티션 수로 자른다
+- `TABLE ACCESS FULL`: 통계상 행 수가 기준보다 많고 파티션으로 좁혀지지 않았으면 거부
+
+```python title="gateway/guard.py"
+"""쿼리 검사. 통과하지 못하면 Rejected에 LLM이 고칠 수 있는 한 줄 힌트를 담는다.
+
+1. 구문: SELECT 한 문장만 허용 (sqlglot)
+2. 테이블: 이 서비스의 시맨틱 모델에 등록된 테이블만 허용
+3. 실행 계획: 실행하지 않고 계획만 본다
+   - Trino: EXPLAIN (TYPE IO)에서 파티션 컬럼 조건과 범위(일수)
+   - Oracle: EXPLAIN PLAN에서 파티션 전체 스캔과 큰 테이블 풀 스캔
+"""
+
+import re
+from datetime import date, timedelta
+
+import sqlglot
+from sqlglot import exp
+
+from gateway.executor_client import ExecutorClient, ExecutorError
+from gateway.semantic import Model
+
+FORBIDDEN = (exp.Insert, exp.Update, exp.Delete, exp.Merge, exp.Create, exp.Drop, exp.Alter,
+             exp.Command, exp.Set, exp.Use)
+
+
+class Rejected(Exception):
+    pass
+
+
+def _example_range(model: Model) -> tuple[str, str]:
+    end = date.today() - timedelta(days=1)
+    start = end - timedelta(days=model.rules.get("default_period_days", 7) - 1)
+    return start.isoformat(), end.isoformat()
+
+
+def parse_select(sql: str, model: Model) -> exp.Expression:
+    dialect = "oracle" if model.engine == "oracle" else "trino"
+    try:
+        statements = [s for s in sqlglot.parse(sql, read=dialect) if s is not None]
+    except sqlglot.errors.ParseError as e:
+        raise Rejected(f"SQL 문법 오류: {str(e).splitlines()[0]}")
+    if len(statements) != 1:
+        raise Rejected("SQL은 한 문장만 보낼 수 있습니다")
+    stmt = statements[0]
+    if not isinstance(stmt, exp.Query) or any(stmt.find_all(*FORBIDDEN)):
+        raise Rejected("조회(SELECT)만 실행할 수 있습니다")
+    return stmt
+
+
+def referenced_tables(stmt: exp.Expression, model: Model) -> set[str]:
+    cte_names = {c.alias_or_name.lower() for c in stmt.find_all(exp.CTE)}
+    found = set()
+    for t in stmt.find_all(exp.Table):
+        if not t.catalog and not t.db and t.name.lower() in cte_names:
+            continue
+        if model.engine == "oracle":
+            owner = t.db or model.default_schema
+            found.add(f"{owner}.{t.name}".upper())
+        else:
+            catalog = t.catalog or model.default_catalog
+            schema = t.db or model.default_schema
+            found.add(f"{catalog}.{schema}.{t.name}".lower())
+    return found
+
+
+def check_tables(tables: set[str], model: Model) -> None:
+    allowed = model.allowed_physical()
+    for t in sorted(tables):
+        if t not in allowed:
+            raise Rejected(f"{t}는 {model.service} 서비스에서 쓸 수 없는 테이블입니다. "
+                           f"사용 가능: {', '.join(sorted(allowed))}")
+
+
+async def check_trino(sql: str, model: Model, ex: ExecutorClient) -> list[str]:
+    stmt = parse_select(sql, model)
+    check_tables(referenced_tables(stmt, model), model)
+    try:
+        io = (await ex.explain(model.service, sql))["io"]
+    except ExecutorError as e:
+        # 엔진의 파티션 필터 필수 설정이 EXPLAIN 단계에서 먼저 거부한 경우: 힌트로 바꾼다
+        m = re.search(r"Filter required on (\S+) for at least one partition column: (\w+)", str(e))
+        if m:
+            start, end = _example_range(model)
+            raise Rejected(f"{model.default_catalog}.{m.group(1)}는 {m.group(2)} 파티션 조건이 필요합니다. "
+                           f"예) WHERE {m.group(2)} BETWEEN '{start}' AND '{end}'")
+        raise
+    notes = []
+    max_days = model.rules.get("max_period_days", 31)
+    for info in io.get("inputTableColumnInfos", []):
+        t = info["table"]
+        fq = f"{t['catalog']}.{t['schemaTable']['schema']}.{t['schemaTable']['table']}"
+        meta = await ex.metadata(model.service, fq)
+        pkeys = meta.get("partition_keys", [])
+        if not pkeys:
+            continue
+        constraint = info.get("constraint", {})
+        if constraint.get("none"):
+            continue  # 항상 거짓인 조건: 읽을 파티션이 없다
+        by_col = {c["columnName"]: c for c in constraint.get("columnConstraints", [])}
+        pcol = next((k for k in pkeys if k in by_col), None)
+        start, end = _example_range(model)
+        if pcol is None:
+            raise Rejected(f"{fq}는 {pkeys[0]} 파티션 조건이 필요합니다. "
+                           f"예) WHERE {pkeys[0]} BETWEEN '{start}' AND '{end}'")
+        ranges = by_col[pcol]["domain"].get("ranges", [])
+        values = []
+        for r in ranges:
+            if "low" not in r or "high" not in r or "value" not in r["low"] or "value" not in r["high"]:
+                raise Rejected(f"{fq}의 {pcol} 조건에 시작이나 끝이 없습니다. 기간을 양쪽 모두 지정하세요")
+            values += [r["low"]["value"], r["high"]["value"]]
+        try:
+            days = (date.fromisoformat(max(values)) - date.fromisoformat(min(values))).days + 1
+        except ValueError:
+            days = len(ranges)  # 날짜가 아닌 파티션: 파티션 개수로 판단
+        if days > max_days:
+            raise Rejected(f"{fq}의 {pcol} 범위가 {days}일({min(values)}~{max(values)})입니다. "
+                           f"최대 {max_days}일까지 허용합니다")
+        notes.append(f"{fq}: {pcol} {min(values)}~{max(values)} ({days}일)")
+    return notes
+
+
+async def check_oracle(sql: str, model: Model, ex: ExecutorClient) -> list[str]:
+    stmt = parse_select(sql, model)
+    tables = referenced_tables(stmt, model)
+    check_tables(tables, model)
+    metas = {t: await ex.metadata(model.service, t) for t in tables}
+    index_owner = {idx: t for t, m in metas.items() for idx in m.get("indexes", {})}
+    plan = (await ex.explain(model.service, sql))["plan"]
+    by_id = {row["id"]: row for row in plan}
+    children: dict[int, list[dict]] = {}
+    for row in plan:
+        children.setdefault(row["parent_id"], []).append(row)
+
+    def table_under(row: dict) -> str | None:
+        stack = [row]
+        while stack:
+            r = stack.pop()
+            if r.get("object_name"):
+                name = f"{r['object_owner']}.{r['object_name']}"
+                if name in metas:
+                    return name
+                if r["object_name"] in index_owner:
+                    return index_owner[r["object_name"]]
+            stack += children.get(r["id"], [])
+        return None
+
+    def partition_parent(row: dict) -> dict | None:
+        r = row
+        while r.get("parent_id") is not None:
+            r = by_id[r["parent_id"]]
+            if r["operation"].startswith("PARTITION"):
+                return r
+        return None
+
+    limit_rows = model.rules.get("full_scan_row_limit", 50000)
+    max_parts = model.rules.get("max_partitions", 4)
+    notes = []
+    for row in plan:
+        op, opt = row["operation"], row.get("options") or ""
+        if op.startswith("PARTITION RANGE"):
+            table = table_under(row)
+            meta = metas.get(table, {})
+            pcol = (meta.get("partition_keys") or ["파티션 키"])[0]
+            if opt == "ALL":
+                start, end = _example_range(model)
+                end_ex = (date.fromisoformat(end) + timedelta(days=1)).isoformat()
+                raise Rejected(f"{table} 파티션 전체를 읽습니다. {pcol} 조건이 필요합니다. "
+                               f"예) WHERE {pcol} >= DATE '{start}' AND {pcol} < DATE '{end_ex}'")
+            p_start, p_stop = row.get("partition_start"), row.get("partition_stop")
+            if str(p_start).isdigit() and str(p_stop).isdigit():
+                # interval 파티션은 끝이 1048575로 나온다. 실제 만들어진 파티션 수로 자른다
+                stop = min(int(p_stop), meta.get("partition_count") or int(p_stop))
+                count = stop - int(p_start) + 1
+                if count > max_parts:
+                    raise Rejected(f"{table} 파티션 {count}개를 읽습니다. 최대 {max_parts}개까지 허용합니다. "
+                                   f"{pcol} 기간을 줄이세요")
+                notes.append(f"{table}: 파티션 {p_start}~{stop} ({count}개)")
+        if op == "TABLE ACCESS" and "FULL" in opt:
+            table = f"{row['object_owner']}.{row['object_name']}"
+            meta = metas.get(table, {})
+            num_rows = meta.get("num_rows") or 0
+            parent = partition_parent(row)
+            pruned = parent is not None and (parent.get("options") or "") != "ALL"
+            if num_rows > limit_rows and not pruned:
+                cols = sorted({c for cs in meta.get("indexes", {}).values() for c in cs})
+                raise Rejected(f"{table} 전체를 읽습니다(약 {num_rows:,}행). "
+                               f"인덱스 컬럼 조건이 필요합니다: {', '.join(cols) or '없음'}")
+        if op == "INDEX":
+            notes.append(f"인덱스 사용: {row['object_name']} ({opt})")
+    return list(dict.fromkeys(notes))  # 같은 메모가 여러 계획 단계에서 나올 수 있다
+
+
+async def check(sql: str, model: Model, ex: ExecutorClient) -> list[str]:
+    if model.engine == "trino":
+        return await check_trino(sql, model, ex)
+    return await check_oracle(sql, model, ex)
+```
+
+```python title="gateway/executor_client.py"
+"""게이트웨이 → 실행기 호출. 게이트웨이는 DB 접속 정보를 갖지 않는다."""
+
+import time
+
+import httpx
+
+from gateway import config
+
+
+class ExecutorError(Exception):
+    def __init__(self, message: str, db_error: bool = False):
+        super().__init__(message)
+        self.db_error = db_error
+
+
+class ExecutorClient:
+    def __init__(self, base_url: str = config.EXECUTOR_URL, token: str = config.EXECUTOR_SERVICE_TOKEN):
+        self.http = httpx.AsyncClient(
+            base_url=base_url,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=httpx.Timeout(60.0),
+        )
+        # 메타데이터는 짧은 TTL로 캐시한다. 권한 정보는 캐시하지 않는다(DB가 매번 판단).
+        self._meta_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+
+    async def _post(self, service: str, action: str, body: dict, end_user: str = "gateway") -> dict:
+        resp = await self.http.post(f"/v1/{service}/{action}", json=body, headers={"X-End-User": end_user})
+        data = resp.json()
+        if resp.status_code != 200:
+            raise ExecutorError(data.get("error", resp.text), db_error=data.get("db_error", False))
+        return data
+
+    async def metadata(self, service: str, table: str, refresh: bool = False) -> dict:
+        key = (service, table)
+        hit = self._meta_cache.get(key)
+        if hit and not refresh and hit[0] > time.monotonic():
+            return hit[1]
+        data = await self._post(service, "metadata", {"table": table})
+        self._meta_cache[key] = (time.monotonic() + config.METADATA_TTL_SECONDS, data)
+        return data
+
+    async def explain(self, service: str, sql: str) -> dict:
+        return await self._post(service, "explain", {"sql": sql})
+
+    async def execute(self, service: str, sql: str, max_rows: int, end_user: str) -> dict:
+        return await self._post(service, "execute", {"sql": sql, "max_rows": max_rows}, end_user=end_user)
+```
+
+```python title="gateway/audit.py"
+"""감사 로그와 사용자별 호출 제한."""
+
+import json
+import threading
+import time
+from collections import defaultdict, deque
+from datetime import datetime, timezone
+
+from gateway import config
+
+_lock = threading.Lock()
+
+
+def write(**record) -> None:
+    record = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), **record}
+    config.AUDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, ensure_ascii=False)
+    with _lock, open(config.AUDIT_LOG, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+class RateLimiter:
+    """1분 창 안의 호출 수를 센다. 복제본이 여러 개면 Redis 같은 공유 저장소로 옮긴다."""
+
+    def __init__(self, per_minute: int):
+        self.per_minute = per_minute
+        self.calls: dict[str, deque] = defaultdict(deque)
+
+    def allow(self, key: str) -> bool:
+        now = time.monotonic()
+        q = self.calls[key]
+        while q and now - q[0] > 60:
+            q.popleft()
+        if len(q) >= self.per_minute:
+            return False
+        q.append(now)
+        return True
+
+
+limiter = RateLimiter(config.RATE_LIMIT_PER_MINUTE)
+```
+
+```python title="gateway/config.py"
+import os
+from pathlib import Path
+
+IDP_ISSUER = os.environ.get("IDP_ISSUER", "https://idp.local")
+IDP_AUDIENCE = os.environ.get("IDP_AUDIENCE", "mcp-query-gateway")
+IDP_SIGNING_KEY = os.environ["IDP_SIGNING_KEY"]
+
+EXECUTOR_URL = os.environ.get("EXECUTOR_URL", "http://executor:9000")
+EXECUTOR_SERVICE_TOKEN = os.environ["EXECUTOR_SERVICE_TOKEN"]
+
+PUBLIC_URL = os.environ.get("GATEWAY_PUBLIC_URL", "http://localhost:18000")
+SEMANTIC_DIR = Path(os.environ.get("SEMANTIC_DIR", Path(__file__).parent.parent / "semantic"))
+AUDIT_LOG = Path(os.environ.get("AUDIT_LOG", Path(__file__).parent.parent / "logs" / "audit.jsonl"))
+
+METADATA_TTL_SECONDS = int(os.environ.get("METADATA_TTL_SECONDS", "300"))
+RATE_LIMIT_PER_MINUTE = int(os.environ.get("RATE_LIMIT_PER_MINUTE", "60"))
+DEFAULT_RESULT_ROWS = 100
+```
+
+### 회귀 테스트와 차이 검사
+
+```python title="gateway/evaluate.py"
+"""검증된 질의 회귀 테스트.
+
+YAML의 verified_queries마다
+  1. 사람이 검증한 SQL을 실행하고
+  2. metric_call을 게이트웨이 컴파일러로 SQL로 만들어 실행한 뒤
+  3. 두 결과가 같은지 비교한다.
+시맨틱 모델(지표 정의, 조인)을 고쳤을 때 답이 바뀌었는지 잡아낸다.
+
+    docker compose exec gateway python -m gateway.evaluate
+"""
+
+import asyncio
+import sys
+from datetime import timedelta
+
+from gateway import config
+from gateway.executor_client import ExecutorClient
+from gateway.guard import check
+from gateway.semantic import load_models
+
+
+def _normalized(result: dict) -> list[tuple]:
+    rows = []
+    for r in result["rows"]:
+        rows.append(tuple(round(v, 4) if isinstance(v, float) else v for v in r))
+    return sorted(rows, key=repr)
+
+
+async def main() -> int:
+    ex = ExecutorClient()
+    failures = 0
+    for model in load_models(config.SEMANTIC_DIR).values():
+        for v in model.verified:
+            start_d, end_d = model.resolve_period(None, None)
+            sql = v["sql"].format(start=start_d.isoformat(), end=end_d.isoformat(),
+                                  end_exclusive=(end_d + timedelta(days=1)).isoformat()).strip()
+            call = v["metric_call"]
+            compiled = model.compile_metric(call["metric"], call.get("group_by", []), start_d, end_d)
+            try:
+                await check(sql, model, ex)
+                await check(compiled, model, ex)
+                expected = await ex.execute(model.service, sql, 1000, end_user="evaluate")
+                actual = await ex.execute(model.service, compiled, 1000, end_user="evaluate")
+            except Exception as e:  # noqa: BLE001
+                failures += 1
+                print(f"FAIL {model.service}: {v['question']}: {e}")
+                continue
+            if _normalized(expected) == _normalized(actual):
+                print(f"PASS {model.service}: {v['question']} ({len(expected['rows'])}행)")
+            else:
+                failures += 1
+                print(f"FAIL {model.service}: {v['question']}: 결과 다름\n"
+                      f"  검증 SQL: {expected['rows']}\n  생성 SQL: {actual['rows']}")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))
+```
+
+```python title="gateway/drift.py"
+"""시맨틱 YAML과 실제 카탈로그의 차이를 찾는다.
+
+- YAML에 설명이 있는데 실제로 없는 컬럼 (컬럼이 지워졌거나 이름이 바뀜)
+- 실제로 있는데 YAML에 설명이 없는 컬럼 (새 컬럼)
+- 파티션 컬럼이 다름
+
+    docker compose exec gateway python -m gateway.drift
+"""
+
+import asyncio
+import sys
+
+from gateway import config
+from gateway.executor_client import ExecutorClient
+from gateway.semantic import load_models
+
+
+async def main() -> int:
+    ex = ExecutorClient()
+    problems = 0
+    for model in load_models(config.SEMANTIC_DIR).values():
+        for name, t in model.tables.items():
+            meta = await ex.metadata(model.service, model.physical(name), refresh=True)
+            actual = {c["name"] for c in meta["columns"]}
+            documented = set(t.get("columns", {}))
+            yaml_part = (t.get("partition") or {}).get("column")
+            real_part = (meta.get("partition_keys") or [None])[0]
+            issues = []
+            if documented - actual:
+                issues.append(f"없는 컬럼: {', '.join(sorted(documented - actual))}")
+            if actual - documented:
+                issues.append(f"설명 없는 컬럼: {', '.join(sorted(actual - documented))}")
+            if yaml_part != real_part:
+                issues.append(f"파티션 불일치: YAML={yaml_part} 실제={real_part}")
+            if issues:
+                problems += 1
+                print(f"DRIFT {model.service}.{name}: " + " / ".join(issues))
+            else:
+                print(f"OK    {model.service}.{name}")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))
+```
+
+## 실행기
+
+```python title="executor/app.py"
+"""뒷단 실행기.
+
+DB 접속 정보는 여기에만 있다. 게이트웨이의 서비스 토큰이 있는 요청만 받고,
+호스트에 포트를 공개하지 않는다(docker-compose의 back 네트워크).
+
+POST /v1/{service}/metadata  {"table": "..."}   컬럼, 파티션 키, 인덱스, 행 수
+POST /v1/{service}/explain   {"sql": "..."}     실행 계획 (실행하지 않음)
+POST /v1/{service}/execute   {"sql": "...", "max_rows": 100}
+"""
+
+import hmac
+import os
+import re
+import time
+import uuid
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+
+import json
+
+import oracledb
+import trino
+import yaml
+from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+SERVICE_TOKEN = os.environ["EXECUTOR_SERVICE_TOKEN"]
+TRINO_HOST = os.environ.get("TRINO_HOST", "trino")
+TRINO_PORT = int(os.environ.get("TRINO_PORT", "8080"))
+ORACLE_DSN = os.environ.get("ORACLE_DSN", "oracle:1521/FREEPDB1")
+QUERY_TIMEOUT_SECONDS = int(os.environ.get("QUERY_TIMEOUT_SECONDS", "30"))
+HARD_MAX_ROWS = 1000
+
+SERVICES = yaml.safe_load((Path(__file__).parent / "services.yaml").read_text())
+
+# 식별자는 바인드할 수 없으므로 형식을 엄격히 제한한다
+TRINO_TABLE_RE = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+\.[a-z0-9_]+$")
+ORACLE_TABLE_RE = re.compile(r"^[A-Z0-9_$#]+\.[A-Z0-9_$#]+$")
+
+_oracle_pools: dict[str, oracledb.ConnectionPool] = {}
+
+
+class BadRequest(Exception):
+    pass
+
+
+def _plain(value):
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    return str(value)
+
+
+def _require_select(sql: str) -> None:
+    # 게이트웨이가 이미 검사하지만 한 번 더 확인한다
+    head = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else ""
+    if head not in ("SELECT", "WITH"):
+        raise BadRequest("SELECT 문만 실행한다")
+
+
+# ---------- Trino ----------
+
+def _trino_conn(cfg: dict, end_user: str):
+    return trino.dbapi.connect(
+        host=TRINO_HOST,
+        port=TRINO_PORT,
+        user=cfg["user"],
+        catalog=cfg["catalog"],
+        schema=cfg["schema"],
+        source="mcp-gateway",
+        client_tags=[f"end_user:{end_user}"],
+        session_properties={"query_max_execution_time": f"{QUERY_TIMEOUT_SECONDS}s"},
+    )
+
+
+def trino_metadata(cfg: dict, table: str) -> dict:
+    if not TRINO_TABLE_RE.match(table):
+        raise BadRequest(f"잘못된 테이블 이름: {table}")
+    cur = _trino_conn(cfg, "executor").cursor()
+    cur.execute(f"DESCRIBE {table}")
+    columns, partition_keys = [], []
+    for name, type_, extra, _comment in cur.fetchall():
+        columns.append({"name": name, "type": type_})
+        if "partition key" in (extra or ""):
+            partition_keys.append(name)
+    return {"table": table, "columns": columns, "partition_keys": partition_keys, "indexes": {}}
+
+
+def trino_explain(cfg: dict, sql: str) -> dict:
+    cur = _trino_conn(cfg, "executor").cursor()
+    cur.execute(f"EXPLAIN (TYPE IO, FORMAT JSON) {sql}")
+    return {"io": json.loads(cur.fetchone()[0])}
+
+
+def trino_execute(cfg: dict, sql: str, max_rows: int, end_user: str) -> dict:
+    cur = _trino_conn(cfg, end_user).cursor()
+    cur.execute(sql)
+    rows = cur.fetchmany(max_rows + 1)
+    truncated = len(rows) > max_rows
+    if truncated:
+        cur.cancel()
+    columns = [d[0] for d in cur.description]
+    return {"columns": columns, "rows": [[_plain(v) for v in r] for r in rows[:max_rows]],
+            "truncated": truncated, "query_id": cur.query_id}
+
+
+# ---------- Oracle ----------
+
+def _oracle_pool(service: str, cfg: dict) -> oracledb.ConnectionPool:
+    if service not in _oracle_pools:
+        _oracle_pools[service] = oracledb.create_pool(
+            user=os.environ[cfg["user_env"]],
+            password=os.environ[cfg["password_env"]],
+            dsn=ORACLE_DSN, min=1, max=4, increment=1,
+        )
+    return _oracle_pools[service]
+
+
+def oracle_metadata(service: str, cfg: dict, table: str) -> dict:
+    table = table.upper()
+    if not ORACLE_TABLE_RE.match(table):
+        raise BadRequest(f"잘못된 테이블 이름: {table}")
+    owner, name = table.split(".")
+    with _oracle_pool(service, cfg).acquire() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT column_name, data_type FROM all_tab_columns "
+            "WHERE owner = :o AND table_name = :t ORDER BY column_id", o=owner, t=name)
+        columns = [{"name": c.lower(), "type": t} for c, t in cur.fetchall()]
+        if not columns:
+            raise BadRequest(f"{table}를 찾을 수 없거나 권한이 없다")
+        cur.execute(
+            "SELECT column_name FROM all_part_key_columns "
+            "WHERE owner = :o AND name = :t AND object_type = 'TABLE' ORDER BY column_position",
+            o=owner, t=name)
+        partition_keys = [r[0].lower() for r in cur.fetchall()]
+        cur.execute(
+            "SELECT index_name, column_name FROM all_ind_columns "
+            "WHERE table_owner = :o AND table_name = :t ORDER BY index_name, column_position",
+            o=owner, t=name)
+        indexes: dict[str, list[str]] = {}
+        for idx, col in cur.fetchall():
+            indexes.setdefault(idx, []).append(col.lower())
+        cur.execute("SELECT num_rows, partitioned FROM all_tables WHERE owner = :o AND table_name = :t",
+                    o=owner, t=name)
+        num_rows, partitioned = cur.fetchone()
+        cur.execute("SELECT COUNT(*) FROM all_tab_partitions WHERE table_owner = :o AND table_name = :t",
+                    o=owner, t=name)
+        partition_count = cur.fetchone()[0]
+    return {"table": table, "columns": columns, "partition_keys": partition_keys, "indexes": indexes,
+            "num_rows": num_rows, "partitioned": partitioned == "YES", "partition_count": partition_count}
+
+
+def oracle_explain(service: str, cfg: dict, sql: str) -> dict:
+    statement_id = uuid.uuid4().hex[:30]
+    with _oracle_pool(service, cfg).acquire() as conn:
+        cur = conn.cursor()
+        # EXPLAIN PLAN은 쿼리를 실행하지 않는다
+        cur.execute(f"EXPLAIN PLAN SET STATEMENT_ID = '{statement_id}' FOR {sql}")
+        cur.execute(
+            "SELECT id, parent_id, operation, options, object_owner, object_name, object_type, "
+            "partition_start, partition_stop, cardinality, cost "
+            "FROM plan_table WHERE statement_id = :s ORDER BY id", s=statement_id)
+        names = [d[0].lower() for d in cur.description]
+        plan = [dict(zip(names, (_plain(v) for v in row))) for row in cur.fetchall()]
+        cur.execute("DELETE FROM plan_table WHERE statement_id = :s", s=statement_id)
+        conn.commit()
+    return {"plan": plan}
+
+
+def oracle_execute(service: str, cfg: dict, sql: str, max_rows: int, end_user: str) -> dict:
+    with _oracle_pool(service, cfg).acquire() as conn:
+        conn.client_identifier = end_user  # DB 감사·세션 조회에 사용자 이름이 남는다
+        conn.call_timeout = QUERY_TIMEOUT_SECONDS * 1000
+        cur = conn.cursor()
+        cur.execute(sql)
+        rows = cur.fetchmany(max_rows + 1)
+        columns = [d[0].lower() for d in cur.description]
+    truncated = len(rows) > max_rows
+    return {"columns": columns, "rows": [[_plain(v) for v in r] for r in rows[:max_rows]],
+            "truncated": truncated}
+
+
+# ---------- HTTP ----------
+
+def _authorized(request: Request) -> bool:
+    header = request.headers.get("authorization", "")
+    return hmac.compare_digest(header, f"Bearer {SERVICE_TOKEN}")
+
+
+async def handle(request: Request) -> JSONResponse:
+    if not _authorized(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    service = request.path_params["service"]
+    action = request.path_params["action"]
+    cfg = SERVICES.get(service)
+    if cfg is None:
+        return JSONResponse({"error": f"unknown service {service}"}, status_code=404)
+    body = await request.json()
+    end_user = request.headers.get("x-end-user", "unknown")
+    engine = cfg["engine"]
+    started = time.monotonic()
+    try:
+        if action == "metadata":
+            fn = (lambda: trino_metadata(cfg, body["table"])) if engine == "trino" else \
+                 (lambda: oracle_metadata(service, cfg, body["table"]))
+        elif action == "explain":
+            _require_select(body["sql"])
+            fn = (lambda: trino_explain(cfg, body["sql"])) if engine == "trino" else \
+                 (lambda: oracle_explain(service, cfg, body["sql"]))
+        elif action == "execute":
+            _require_select(body["sql"])
+            max_rows = max(1, min(int(body.get("max_rows", 100)), HARD_MAX_ROWS))
+            fn = (lambda: trino_execute(cfg, body["sql"], max_rows, end_user)) if engine == "trino" else \
+                 (lambda: oracle_execute(service, cfg, body["sql"], max_rows, end_user))
+        else:
+            return JSONResponse({"error": f"unknown action {action}"}, status_code=404)
+        result = await run_in_threadpool(fn)
+    except BadRequest as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    except (trino.exceptions.TrinoQueryError, oracledb.DatabaseError) as e:
+        # DB가 거부한 경우 (권한, 파티션 필터 필수, 시간 초과 등)
+        message = getattr(e, "message", None) or str(e).splitlines()[0]
+        return JSONResponse({"error": message, "db_error": True}, status_code=422)
+    result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+    return JSONResponse(result)
+
+
+async def health(_: Request) -> JSONResponse:
+    return JSONResponse({"ok": True})
+
+
+app = Starlette(routes=[
+    Route("/health", health),
+    Route("/v1/{service}/{action}", handle, methods=["POST"]),
+])
+```
+
+## 시험 코드
+
+```python title="scripts/issue_token.py"
+"""로컬 IdP 대신 시험용 토큰을 발급한다.
+
+    .venv/bin/python scripts/issue_token.py alice svc-payment
+"""
+
+import os
+import sys
+import time
+from pathlib import Path
+
+import jwt
+
+
+def load_env(path: Path = Path(__file__).parent.parent / ".env") -> None:
+    if path.exists():
+        for line in path.read_text().splitlines():
+            if line.strip() and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip())
+
+
+def issue(sub: str, groups: list[str], ttl_seconds: int = 3600) -> str:
+    load_env()
+    now = int(time.time())
+    claims = {"iss": os.environ["IDP_ISSUER"], "aud": os.environ["IDP_AUDIENCE"], "sub": sub,
+              "groups": groups, "iat": now, "exp": now + ttl_seconds}
+    return jwt.encode(claims, os.environ["IDP_SIGNING_KEY"], algorithm="HS256")
+
+
+if __name__ == "__main__":
+    print(issue(sys.argv[1], sys.argv[2:]))
+```
+
+```python title="tests/mcp_client.py"
+"""시험용 MCP 클라이언트: 토큰을 붙여 서비스 주소로 접속한다."""
+
+import contextlib
+import os
+import sys
+from pathlib import Path
+
+import httpx2
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
+
+sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
+from issue_token import issue  # noqa: E402
+
+GATEWAY = os.environ.get("GATEWAY", "http://127.0.0.1:18000")
+
+
+@contextlib.asynccontextmanager
+async def connect(service: str, token: str):
+    async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}, timeout=120) as http:
+        async with Client(streamable_http_client(f"{GATEWAY}/{service}/mcp", http_client=http)) as client:
+            yield client
+
+
+def text_of(result) -> str:
+    return "\n".join(getattr(c, "text", "") for c in result.content)
+
+
+async def call(service: str, sub: str, groups: list[str], tool: str, args: dict):
+    async with connect(service, issue(sub, groups)) as client:
+        result = await client.call_tool(tool, args)
+        return result.is_error, text_of(result)
+```
+
+```python title="tests/test_e2e.py"
+"""docker compose로 띄운 전체 구성을 대상으로 하는 시험.
+
+    docker compose up -d && ./scripts/init_trino.sh && ./scripts/init_oracle.sh
+    .venv/bin/pytest -q
+"""
+
+import asyncio
+import json
+import subprocess
+import sys
+import time
+from datetime import date, timedelta
+from pathlib import Path
+
+import httpx
+import jwt
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+from mcp_client import GATEWAY, call, connect  # noqa: E402
+from issue_token import issue, load_env  # noqa: E402
+
+ROOT = Path(__file__).parent.parent
+# 호출 제한(사용자당 분당 60회)에 걸리지 않도록 실행마다 사용자 이름을 바꾼다
+RUN = str(time.time_ns())[-6:]
+PAY = ("payment", f"alice-{RUN}", ["svc-payment"])
+SET = ("settlement", f"bob-{RUN}", ["svc-settlement"])
+YESTERDAY = (date.today() - timedelta(days=1)).isoformat()
+
+
+def run(service, sub, groups, tool, args):
+    return asyncio.run(call(service, sub, groups, tool, args))
+
+
+def compose(*args, check=False) -> subprocess.CompletedProcess:
+    return subprocess.run(["docker", "compose", *args], cwd=ROOT, capture_output=True, text=True, check=check)
+
+
+def mcp_post(service: str, token: str | None) -> httpx.Response:
+    headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+    return httpx.post(f"{GATEWAY}/{service}/mcp", headers=headers, json=body, timeout=30)
+
+
+# ---------- 1. 인증과 서비스별 주소 ----------
+
+def test_no_token_is_401():
+    assert mcp_post("payment", None).status_code == 401
+
+
+def test_bad_signature_is_401():
+    load_env()
+    forged = jwt.encode({"sub": "mallory", "groups": ["svc-payment"], "iss": "https://idp.local",
+                         "aud": "mcp-query-gateway", "exp": int(time.time()) + 60}, "wrong-key-0123456789-0123456789-xx",
+                        algorithm="HS256")
+    assert mcp_post("payment", forged).status_code == 401
+
+
+def test_expired_token_is_401():
+    assert mcp_post("payment", issue("alice", ["svc-payment"], ttl_seconds=-10)).status_code == 401
+
+
+def test_other_service_address_is_403():
+    token = issue("alice", ["svc-payment"])
+    assert mcp_post("settlement", token).status_code == 403
+    assert mcp_post("ad", token).status_code == 403
+
+
+def test_user_in_two_groups_can_use_both():
+    token = issue("carol", ["svc-payment", "svc-settlement"])
+    assert mcp_post("payment", token).status_code == 200
+    assert mcp_post("settlement", token).status_code == 200
+
+
+def test_tools_per_service():
+    async def names():
+        async with connect("payment", issue("alice", ["svc-payment"])) as c:
+            return sorted(t.name for t in (await c.list_tools()).tools)
+    assert asyncio.run(names()) == ["describe", "query_metric", "run_sql", "search_semantic"]
+
+
+# ---------- 2. 시맨틱 검색과 지표 조회 ----------
+
+def test_search_finds_metric_and_example():
+    err, text = run(*PAY, "search_semantic", {"question": "지난주 지역별 매출 알려줘"})
+    assert not err
+    assert "metric revenue" in text and "dimension region" in text and "example" in text
+
+
+def test_search_sees_only_own_service():
+    err, text = run(*PAY, "search_semantic", {"question": "캠페인 광고비"})
+    assert not err
+    assert "campaign" not in text and "ad_spend" not in text
+
+
+def test_describe_merges_catalog_types_with_yaml_docs():
+    err, text = run(*PAY, "describe", {"names": ["orders"]})
+    assert not err
+    assert "파티션: dt" in text and "amount bigint: 주문 금액(원)" in text
+
+
+def test_query_metric_generates_partition_filter():
+    err, text = run(*PAY, "query_metric", {"metric": "revenue", "group_by": ["region"]})
+    assert not err, text
+    assert "orders.dt BETWEEN" in text and "orders.status = 'PAID'" in text
+    assert text.count("\n") > 5 and "서울" in text
+
+
+def test_query_metric_with_join():
+    err, text = run(*PAY, "query_metric", {"metric": "buyer_count", "group_by": ["signup_channel"]})
+    assert not err, text
+    assert "JOIN hive.payment.users AS users" in text and "organic" in text
+
+
+def test_query_metric_period_limit():
+    err, text = run(*PAY, "query_metric", {"metric": "revenue", "start_date": "2026-01-01", "end_date": YESTERDAY})
+    assert err and "최대 31일" in text
+
+
+def test_query_metric_unknown_metric_lists_options():
+    err, text = run(*PAY, "query_metric", {"metric": "profit"})
+    assert err and "revenue" in text
+
+
+def test_oracle_query_metric():
+    err, text = run(*SET, "query_metric", {"metric": "settle_amount", "group_by": ["category"]})
+    assert not err, text
+    assert "settlements.settle_date >= DATE" in text and "음식" in text
+
+
+# ---------- 3. Trino 쿼리 검사 ----------
+
+def test_trino_missing_partition_rejected_with_hint():
+    err, text = run(*PAY, "run_sql", {"sql": "SELECT count(*) FROM hive.payment.orders"})
+    assert err and "dt 파티션 조건이 필요합니다" in text and "WHERE dt BETWEEN" in text
+
+
+def test_trino_wide_range_rejected():
+    # 엔진의 파티션 필터 필수 설정은 통과하지만 60개 파티션을 모두 읽는 쿼리
+    err, text = run(*PAY, "run_sql", {"sql": "SELECT count(*) FROM orders WHERE dt > '2000-01-01'"})
+    assert err and "60일" in text and "최대 31일" in text
+
+
+def test_trino_function_on_partition_column_is_resolved():
+    month = date.today().strftime("%Y-%m")
+    err, text = run(*PAY, "run_sql", {"sql": f"SELECT count(*) FROM orders WHERE substr(dt, 1, 7) = '{month}'"})
+    assert not err, text
+
+
+def test_trino_good_query_passes():
+    err, text = run(*PAY, "run_sql", {"sql": f"SELECT region, count(*) AS n FROM orders WHERE dt = '{YESTERDAY}' GROUP BY region"})
+    assert not err, text
+    assert "1일" in text
+
+
+def test_trino_cte_and_join_pass():
+    sql = (f"WITH o AS (SELECT * FROM orders WHERE dt = '{YESTERDAY}') "
+           "SELECT u.signup_channel, count(*) FROM o JOIN users u ON o.user_id = u.user_id GROUP BY 1")
+    err, text = run(*PAY, "run_sql", {"sql": sql})
+    assert not err, text
+
+
+def test_trino_other_service_table_rejected():
+    err, text = run(*PAY, "run_sql", {"sql": f"SELECT * FROM hive.ad.campaign_spend WHERE dt = '{YESTERDAY}'"})
+    assert err and "쓸 수 없는 테이블" in text
+
+
+@pytest.mark.parametrize("sql", [
+    "DELETE FROM orders WHERE dt = '2026-12-01'",
+    "SET SESSION hive.query_partition_filter_required = false",
+    f"SELECT 1 FROM orders WHERE dt = '{YESTERDAY}'; SELECT 2",
+    "CREATE TABLE x AS SELECT 1 AS a",
+])
+def test_trino_non_select_rejected(sql):
+    err, text = run(*PAY, "run_sql", {"sql": sql})
+    assert err and "거부" in text
+
+
+def test_result_rows_capped():
+    err, text = run(*PAY, "run_sql", {"sql": f"SELECT * FROM orders WHERE dt = '{YESTERDAY}'", "limit": 10})
+    assert not err
+    assert text.startswith("10행 (최대 10행에서 잘림")
+
+
+# ---------- 4. Oracle 쿼리 검사 ----------
+
+def test_oracle_all_partitions_rejected():
+    err, text = run(*SET, "run_sql", {"sql": "SELECT SUM(amount) FROM settle.settlements"})
+    assert err and "파티션 전체를 읽습니다" in text
+
+
+def test_oracle_too_many_partitions_rejected():
+    err, text = run(*SET, "run_sql", {"sql": "SELECT SUM(amount) FROM settle.settlements WHERE settle_date >= DATE '2025-06-01'"})
+    assert err and "최대 4개" in text
+
+
+def test_oracle_pruned_partition_passes():
+    first = date.today().replace(day=1).isoformat()
+    err, text = run(*SET, "run_sql", {"sql": f"SELECT SUM(amount) FROM settle.settlements WHERE settle_date >= DATE '{first}' AND settle_date < DATE '{date.today()}'"})
+    assert not err, text
+    assert "(1개)" in text
+
+
+def test_oracle_big_table_full_scan_rejected():
+    err, text = run(*SET, "run_sql", {"sql": "SELECT * FROM settle.payouts WHERE merchant_id = 7"})
+    assert err and "200,000행" in text and "payout_id" in text
+
+
+def test_oracle_index_lookup_passes():
+    err, text = run(*SET, "run_sql", {"sql": "SELECT * FROM settle.payouts WHERE payout_id = 12345"})
+    assert not err and "UNIQUE SCAN" in text
+
+
+def test_oracle_small_table_passes():
+    err, text = run(*SET, "run_sql", {"sql": "SELECT category, COUNT(*) FROM settle.merchants GROUP BY category"})
+    assert not err, text
+
+
+def test_oracle_unregistered_table_rejected():
+    err, text = run(*SET, "run_sql", {"sql": "SELECT * FROM settle.internal_audit"})
+    assert err and "쓸 수 없는 테이블" in text
+
+
+# ---------- 5. 직접 접근 차단과 DB 쪽 마지막 방어선 ----------
+
+def published(service: str) -> bool:
+    """호스트에 포트가 공개됐는지. 공개되면 '127.0.0.1:18000->8000/tcp'처럼 -> 가 붙는다."""
+    return "->" in compose("ps", service, "--format", "{{.Ports}}").stdout
+
+
+def test_only_gateway_is_published():
+    assert published("gateway")
+    assert not published("executor")
+    assert not published("trino")
+    assert not published("oracle")
+
+
+def test_executor_not_reachable_from_host():
+    with pytest.raises(httpx.HTTPError):
+        httpx.post("http://127.0.0.1:9000/v1/payment/execute", json={"sql": "SELECT 1"}, timeout=3)
+
+
+def test_executor_requires_service_token():
+    script = ("import httpx;"
+              "r=httpx.post('http://executor:9000/v1/payment/execute',json={'sql':'SELECT 1'});"
+              "print(r.status_code)")
+    out = compose("exec", "-T", "gateway", "python", "-c", script)
+    assert out.stdout.strip() == "401"
+
+
+def trino_as(user: str, sql: str) -> str:
+    out = compose("exec", "-T", "trino", "trino", "--user", user, "--execute", sql)
+    return out.stdout + out.stderr
+
+
+def test_trino_engine_requires_partition_filter():
+    assert "Filter required" in trino_as("svc_payment", "SELECT count(*) FROM hive.payment.orders")
+
+
+def test_trino_engine_denies_other_schema():
+    assert "Access Denied" in trino_as("svc_payment", f"SELECT * FROM hive.ad.campaign_spend WHERE dt = '{YESTERDAY}'")
+
+
+def test_trino_engine_denies_disabling_partition_filter():
+    out = trino_as("svc_payment", "SET SESSION hive.query_partition_filter_required = false")
+    assert "Access Denied" in out
+
+
+def oracle_as_service(sql: str) -> str:
+    out = compose("exec", "-T", "oracle", "bash", "-c",
+                  f"echo \"{sql};\" | sqlplus -s svc_settlement/svc_settlement_pw@localhost:1521/FREEPDB1")
+    return out.stdout + out.stderr
+
+
+def test_oracle_engine_denies_unggranted_table():
+    assert "ORA-00942" in oracle_as_service("SELECT * FROM settle.internal_audit")
+
+
+def test_oracle_engine_denies_write():
+    out = oracle_as_service("DELETE FROM settle.merchants")
+    assert "ORA-41900" in out or "ORA-01031" in out  # 23ai는 ORA-41900: missing DELETE privilege
+
+
+# ---------- 6. 감사 로그, 호출 제한, 회귀 테스트 ----------
+
+def test_audit_log_has_user_service_sql():
+    run(*PAY, "run_sql", {"sql": "SELECT count(*) FROM hive.payment.orders"})
+    lines = (ROOT / "logs" / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+    last = [json.loads(line) for line in lines if '"run_sql"' in line and PAY[1] in line][-1]
+    assert last["user"] == PAY[1] and last["service"] == "payment"
+    assert last["verdict"] == "rejected" and "orders" in last["sql"]
+
+
+def test_forbidden_access_is_audited():
+    mcp_post("settlement", issue("eve", ["svc-payment"]))
+    lines = (ROOT / "logs" / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+    assert any('"eve"' in line and '"forbidden"' in line for line in lines)
+
+
+def test_rate_limit():
+    async def flood():
+        async with connect("payment", issue(f"flood-{time.time_ns()}", ["svc-payment"])) as c:
+            results = [await c.call_tool("search_semantic", {"question": "매출"}) for _ in range(61)]
+        return results
+    results = asyncio.run(flood())
+    assert not results[0].is_error
+    assert results[-1].is_error and "호출이 너무 많습니다" in results[-1].content[0].text
+
+
+def test_verified_queries_match_compiled_metrics():
+    out = compose("exec", "-T", "gateway", "python", "-m", "gateway.evaluate")
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert "FAIL" not in out.stdout
+
+
+def test_semantic_yaml_matches_catalog():
+    out = compose("exec", "-T", "gateway", "python", "-m", "gateway.drift")
+    assert out.returncode == 0, out.stdout + out.stderr
+```
