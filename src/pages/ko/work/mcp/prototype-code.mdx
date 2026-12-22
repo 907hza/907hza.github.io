@@ -143,7 +143,12 @@ def build_server(model: Model) -> MCPServer:
         head = f"{len(result['rows'])}행"
         if result["truncated"]:
             head += f" (최대 {limit}행에서 잘림. 집계하거나 기간을 줄이세요)"
-        return f"{head}\n{to_csv(result)}\n\n검사: {'; '.join(notes) or '통과'}\nSQL:\n{sql}"
+        out = f"{head}\n{to_csv(result)}\n\n검사: {'; '.join(notes) or '통과'}\nSQL:\n{sql}"
+        return scoped(view, out)
+
+    def scoped(view: Model, text: str) -> str:
+        """행 권한이 좁은 역할이면 결과 끝에 범위를 붙인다. 빈 결과를 '데이터 없음'으로 오해하지 않게."""
+        return f"{text}\n\n권한 범위({view.role}): {view.scope}" if view.scope else text
 
     @mcp.tool()
     async def search_semantic(question: str) -> str:
@@ -153,9 +158,9 @@ def build_server(model: Model) -> MCPServer:
         audit.write(user=user.sub, service=model.service, role=view.role, tool="search_semantic",
                     question=question, hits=[h.name for h in hits])
         if not hits:
-            return ("관련 항목이 없습니다. 지표: " + ", ".join(view.metrics)
-                    + " / 테이블: " + ", ".join(view.tables))
-        return "\n".join(h.line for h in hits)
+            return scoped(view, "관련 항목이 없습니다. 지표: " + ", ".join(view.metrics)
+                          + " / 테이블: " + ", ".join(view.tables))
+        return scoped(view, "\n".join(h.line for h in hits))
 
     @mcp.tool()
     async def describe(names: list[str]) -> str:
@@ -173,24 +178,27 @@ def build_server(model: Model) -> MCPServer:
             else:
                 out.append(f"{name}: 없음")
         audit.write(user=user.sub, service=model.service, role=view.role, tool="describe", names=names)
-        return "\n\n".join(out)
+        return scoped(view, "\n\n".join(out))
 
     @mcp.tool()
-    async def query_metric(metric: str, group_by: list[str] | None = None, start_date: str | None = None,
-                           end_date: str | None = None, limit: int = config.DEFAULT_RESULT_ROWS) -> str:
+    async def query_metric(metric: str, group_by: list[str] | None = None,
+                           filters: dict[str, str | list[str]] | None = None,
+                           start_date: str | None = None, end_date: str | None = None,
+                           limit: int = config.DEFAULT_RESULT_ROWS) -> str:
         """정의된 지표를 차원별로 집계한다. SQL은 게이트웨이가 만든다.
+        filters는 차원 이름 → 값(또는 값 목록). 예: {"chamber": "EQP_02-PM1"}
         기간(YYYY-MM-DD, 양 끝 포함)을 생략하면 기본 기간을 쓴다."""
         user, view = begin("query_metric")
         group_by = group_by or []
         try:
             start_d, end_d = view.resolve_period(start_date, end_date)
-            sql = view.compile_metric(metric, group_by, start_d, end_d)
+            sql = view.compile_metric(metric, group_by, start_d, end_d, filters)
         except SemanticError as e:
             audit.write(user=user.sub, service=model.service, role=view.role, tool="query_metric",
-                        verdict="rejected", reason=str(e), metric=metric, group_by=group_by)
+                        verdict="rejected", reason=str(e), metric=metric, group_by=group_by, filters=filters)
             raise ToolError(str(e))
         text = await run_checked(user, view, "query_metric", sql, limit,
-                                 {"metric": metric, "group_by": group_by})
+                                 {"metric": metric, "group_by": group_by, "filters": filters})
         return f"기간 {start_d}~{end_d} · " + text
 
     @mcp.tool()
@@ -374,6 +382,7 @@ class Model:
         self.roles: dict = raw["roles"]
         self.allowed_groups: list[str] = [a["group"] for a in self.access]
         self.role: str | None = raw.get("_role")
+        self.scope: str = raw.get("_scope", "")  # 역할의 행·컬럼 권한 범위. LLM이 빈 결과를 오해하지 않게 알린다
         self.rules: dict = raw.get("rules", {})
         self.tables: dict = raw.get("tables", {})
         self.metrics: dict = raw.get("metrics", {})
@@ -396,12 +405,18 @@ class Model:
         정확도와 토큰을 위한 것이고, 실제 데이터 권한은 DB가 판단한다."""
         if role not in self.roles:
             raise SemanticError(f"정의되지 않은 역할: {role}")
-        keep = set(self.roles[role]["tables"])
+        spec = self.roles[role]
+        keep = set(spec["tables"])
         raw = dict(self.raw)
         raw["_role"] = role
+        raw["_scope"] = spec.get("scope", "")
         raw["tables"] = {k: v for k, v in self.tables.items() if k in keep}
         raw["metrics"] = {k: v for k, v in self.metrics.items() if v["table"] in keep}
         raw["dimensions"] = {k: v for k, v in self.dimensions.items() if v["table"] in keep}
+        # 행 권한이 좁은 역할은 차원 값 목록도 그 범위로 바꿔 보여준다
+        for name, values in spec.get("dimension_values", {}).items():
+            if name in raw["dimensions"]:
+                raw["dimensions"][name] = {**raw["dimensions"][name], "values": values}
         raw["joins"] = [j for j in self.joins
                         if j["left"].split(".")[0] in keep and j["right"].split(".")[0] in keep]
         raw["verified_queries"] = [
@@ -512,7 +527,18 @@ class Model:
                 return f"JOIN {self._table_ref(other)} ON {j['left']} = {j['right']}"
         raise SemanticError(f"{base}와 {other}의 조인 관계가 정의되어 있지 않습니다")
 
-    def compile_metric(self, metric: str, group_by: list[str], start_d: date, end_d: date) -> str:
+    def filter_condition(self, name: str, values) -> str:
+        """차원 값 필터. 값은 따옴표를 이스케이프한 문자열 리터럴로만 넣는다."""
+        if name not in self.dimensions:
+            raise SemanticError(f"알 수 없는 필터 차원 {name}. 사용 가능: {', '.join(self.dimensions)}")
+        values = values if isinstance(values, list) else [values]
+        if not values or len(values) > 50:
+            raise SemanticError("필터 값은 1~50개까지 줄 수 있습니다")
+        literals = ", ".join("'" + str(v).replace("'", "''") + "'" for v in values)
+        return f"{self.dimensions[name]['expr']} IN ({literals})"
+
+    def compile_metric(self, metric: str, group_by: list[str], start_d: date, end_d: date,
+                       filters: dict | None = None) -> str:
         if metric not in self.metrics:
             raise SemanticError(f"알 수 없는 지표 {metric}. 사용 가능: {', '.join(self.metrics)}")
         unknown = [g for g in group_by if g not in self.dimensions]
@@ -521,14 +547,18 @@ class Model:
         m = self.metrics[metric]
         base = m["table"]
         dims = [(g, self.dimensions[g]) for g in group_by]
+        filters = filters or {}
+        filter_dims = [self.dimensions[f] for f in filters if f in self.dimensions]
 
-        tables = [base] + [d["table"] for _, d in dims if d["table"] != base]
+        tables = [base] + [d["table"] for _, d in dims if d["table"] != base] \
+            + [d["table"] for d in filter_dims if d["table"] != base]
         tables = list(dict.fromkeys(tables))
         from_sql = [f"FROM {self._table_ref(base)}"] + [self._join_clause(base, t) for t in tables[1:]]
 
         where = [c for c in (self.period_condition(t, start_d, end_d) for t in tables) if c]
         if m.get("filter"):
             where.append(m["filter"])
+        where += [self.filter_condition(name, values) for name, values in filters.items()]
         if not any(self.tables[t].get("partition") for t in tables):
             raise SemanticError(f"{metric}에 기간 조건을 걸 파티션 컬럼이 없습니다")
 
@@ -549,7 +579,8 @@ class Model:
 
     def describe_dimension(self, name: str) -> str:
         d = self.dimensions[name]
-        return f"dimension {name} ({d.get('label', '')}): {d['expr']}"
+        values = f" 값: {', '.join(map(str, d['values']))}" if d.get("values") else ""
+        return f"dimension {name} ({d.get('label', '')}): {d['expr']}{values}"
 
     def describe_table(self, name: str, meta: dict) -> str:
         t = self.tables[name]
@@ -1749,4 +1780,72 @@ def test_db_enforces_ops_account_directly():
     out = compose("exec", "-T", "oracle", "bash", "-c",
                   "echo 'SELECT COUNT(*) FROM settle.payouts;' | sqlplus -s svc_settle_ops/svc_settle_ops_pw@localhost:1521/FREEPDB1")
     assert "ORA-00942" in out.stdout
+
+
+# ---------- 8. TTTM 서비스: 매칭 판정, 차원 필터, 장비 담당 역할 ----------
+# tttm: svc-tttm → engineer (전체 장비), svc-tttm-eqp01 → eqp01 (EQP_01 행만)
+
+TTTM_ENG = ("tttm", f"eng-{RUN}", ["svc-tttm"])
+TTTM_EQP01 = ("tttm", f"eqp01-{RUN}", ["svc-tttm-eqp01"])
+
+
+def test_tttm_matching_rate_finds_planted_mismatch():
+    err, text = run(*TTTM_ENG, "query_metric", {"metric": "matching_rate", "group_by": ["chamber"]})
+    assert not err, text
+    assert "EQP_02-PM1,40.0" in text and "EQP_01-PM2,80.0" in text
+
+
+def test_tttm_filter_narrows_to_one_chamber():
+    err, text = run(*TTTM_ENG, "query_metric",
+                    {"metric": "mismatch_count", "group_by": ["param"], "filters": {"chamber": "EQP_02-PM1"}})
+    assert not err, text
+    assert "IN ('EQP_02-PM1')" in text
+    assert "Chamber_Pressure,7" in text and "RF_Fwd,0" in text
+
+
+def test_tttm_filter_value_is_escaped():
+    err, text = run(*TTTM_ENG, "query_metric",
+                    {"metric": "matching_rate", "filters": {"chamber": "x' OR '1'='1"}})
+    assert not err, text
+    assert "IN ('x'' OR ''1''=''1')" in text
+
+
+def test_tttm_filter_unknown_dimension_rejected():
+    err, text = run(*TTTM_ENG, "query_metric", {"metric": "matching_rate", "filters": {"dt": "2026-01-01"}})
+    assert err and "알 수 없는 필터 차원" in text
+
+
+def test_tttm_overlap_catches_unstable_chamber():
+    err, text = run(*TTTM_ENG, "query_metric",
+                    {"metric": "overlap_matching_rate", "group_by": ["chamber", "param"],
+                     "filters": {"chamber": "EQP_02-PM3", "param": "Chamber_Pressure"}})
+    assert not err, text
+    rate = float(text.split("EQP_02-PM3,Chamber_Pressure,")[1].split()[0])
+    assert rate < 50
+
+
+def test_tttm_raw_table_needs_partition():
+    err, text = run(*TTTM_ENG, "run_sql", {"sql": "SELECT count(*) FROM fdc_summary WHERE wafer_type = 'DUMMY'"})
+    assert err and "dt" in text
+
+
+def test_tttm_eqp01_role_sees_only_eqp01():
+    err, text = run(*TTTM_EQP01, "query_metric", {"metric": "matching_rate", "group_by": ["chamber"]})
+    assert not err, text
+    assert "EQP_01-PM2" in text and "EQP_02" not in text.split("검사:")[0]
+
+
+def test_tttm_db_enforces_eqp01_account_directly():
+    out = trino_as("svc_tttm_eqp01", f"SELECT DISTINCT eqp_id FROM hive.tttm.fdc_summary WHERE dt = '{YESTERDAY}'")
+    assert "EQP_01" in out and "EQP_02" not in out
+
+
+def test_tttm_eqp01_scope_is_told_to_llm():
+    # 행 필터로 빈 결과가 나와도 LLM이 '데이터 없음'으로 오해하지 않게 범위를 알린다
+    err, text = run(*TTTM_EQP01, "query_metric",
+                    {"metric": "matching_rate", "filters": {"chamber": "EQP_02-PM1"}})
+    assert not err, text
+    assert "권한 범위(eqp01)" in text and "권한 밖" in text
+    err, text = run(*TTTM_EQP01, "describe", {"names": ["chamber"]})
+    assert "EQP_01-PM1" in text and "EQP_02-PM1, " not in text.split("권한 범위")[0]
 ```

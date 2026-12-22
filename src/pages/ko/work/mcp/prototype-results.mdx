@@ -1,20 +1,20 @@
 ---
 layout: '@/layouts/Markdown.astro'
 title: '로컬 구현 3: 검증 결과'
-description: '57개 시나리오 결과, 그룹별 권한, 실제 호출 출력, 감사 로그, 시험하며 알게 된 점과 한계'
+description: '66개 시나리오 결과, 그룹별 권한, 실제 호출 출력, 감사 로그, 시험하며 알게 된 점과 한계'
 sidebarLabel: '로컬 구현 3: 검증 결과'
 order: 9
 ---
 
 
-[로컬 구현 1](/ko/work/mcp/prototype)의 구성을 빈 볼륨에서 처음부터 띄우고 `pytest`를 돌렸다. **57개 시나리오가 모두 통과했다.** 처음 45개로 시작했고, 같은 서비스 안에서 그룹마다 권한이 다른 경우를 12개 더 넣었다. 볼륨을 지우고 처음부터 다시 띄워서 같은 결과를 확인했다.
+[로컬 구현 1](/ko/work/mcp/prototype)의 구성을 빈 볼륨에서 처음부터 띄우고 `pytest`를 돌렸다. **66개 시나리오가 모두 통과했다.** 처음 45개로 시작했다. 같은 서비스 안에서 그룹마다 권한이 다른 경우 12개, TTTM 서비스 9개를 더 넣었다. 실제 LLM으로 자연어 질의를 시험한 결과는 [로컬 구현 4](/ko/work/mcp/prototype-llm)에 따로 정리했다. 볼륨을 지우고 처음부터 다시 띄워서 같은 결과를 확인했다.
 
 ```text
 $ docker compose down -v && docker compose up -d --build --wait
 $ ./scripts/init_trino.sh && ./scripts/init_oracle.sh
 $ .venv/bin/pytest -q
-.............................................                            [100%]
-57 passed in 11.05s
+..................................................................       [100%]
+66 passed in 11.52s
 ```
 
 ## 시나리오별 결과
@@ -32,66 +32,75 @@ $ .venv/bin/pytest -q
 | 그룹별 권한 | 매핑 없는 그룹 403. 서울 담당은 서울 행만, `user_id` 가림, users 테이블·가입 경로 차원·관련 예시 안 보임. 두 그룹이면 넓은 역할. 정산 운영은 지급 거부, 재무는 허용. 실행기는 모르는 역할 403. DB에 역할 계정으로 직접 붙어도 같은 제한 | 통과 |
 | 운영 | 감사 로그에 사용자·서비스·역할·SQL·판정. 403도 기록. 분당 60회 초과 시 거부. 검증된 질의 회귀 테스트. YAML·카탈로그 차이 없음 | 통과 |
 
-전체 테스트 이름 (57개):
+전체 테스트 이름 (66개):
 
 ```text
 tests/test_e2e.py::test_no_token_is_401 PASSED                           [  1%]
 tests/test_e2e.py::test_bad_signature_is_401 PASSED                      [  3%]
-tests/test_e2e.py::test_expired_token_is_401 PASSED                      [  5%]
-tests/test_e2e.py::test_other_service_address_is_403 PASSED              [  7%]
-tests/test_e2e.py::test_user_in_two_groups_can_use_both PASSED           [  8%]
-tests/test_e2e.py::test_tools_per_service PASSED                         [ 10%]
-tests/test_e2e.py::test_search_finds_metric_and_example PASSED           [ 12%]
-tests/test_e2e.py::test_search_sees_only_own_service PASSED              [ 14%]
-tests/test_e2e.py::test_describe_merges_catalog_types_with_yaml_docs PASSED [ 15%]
-tests/test_e2e.py::test_query_metric_generates_partition_filter PASSED   [ 17%]
-tests/test_e2e.py::test_query_metric_with_join PASSED                    [ 19%]
-tests/test_e2e.py::test_query_metric_period_limit PASSED                 [ 21%]
-tests/test_e2e.py::test_query_metric_unknown_metric_lists_options PASSED [ 22%]
-tests/test_e2e.py::test_oracle_query_metric PASSED                       [ 24%]
-tests/test_e2e.py::test_trino_missing_partition_rejected_with_hint PASSED [ 26%]
-tests/test_e2e.py::test_trino_wide_range_rejected PASSED                 [ 28%]
-tests/test_e2e.py::test_trino_function_on_partition_column_is_resolved PASSED [ 29%]
-tests/test_e2e.py::test_trino_good_query_passes PASSED                   [ 31%]
-tests/test_e2e.py::test_trino_cte_and_join_pass PASSED                   [ 33%]
-tests/test_e2e.py::test_trino_other_service_table_rejected PASSED        [ 35%]
-tests/test_e2e.py::test_trino_non_select_rejected[DELETE FROM orders WHERE dt = '2026-12-01'] PASSED [ 36%]
-tests/test_e2e.py::test_trino_non_select_rejected[SET SESSION hive.query_partition_filter_required = false] PASSED [ 38%]
-tests/test_e2e.py::test_trino_non_select_rejected[SELECT 1 FROM orders WHERE dt = '2026-12-21'; SELECT 2] PASSED [ 40%]
-tests/test_e2e.py::test_trino_non_select_rejected[CREATE TABLE x AS SELECT 1 AS a] PASSED [ 42%]
-tests/test_e2e.py::test_result_rows_capped PASSED                        [ 43%]
-tests/test_e2e.py::test_oracle_all_partitions_rejected PASSED            [ 45%]
-tests/test_e2e.py::test_oracle_too_many_partitions_rejected PASSED       [ 47%]
-tests/test_e2e.py::test_oracle_pruned_partition_passes PASSED            [ 49%]
-tests/test_e2e.py::test_oracle_big_table_full_scan_rejected PASSED       [ 50%]
-tests/test_e2e.py::test_oracle_index_lookup_passes PASSED                [ 52%]
-tests/test_e2e.py::test_oracle_small_table_passes PASSED                 [ 54%]
-tests/test_e2e.py::test_oracle_unregistered_table_rejected PASSED        [ 56%]
-tests/test_e2e.py::test_only_gateway_is_published PASSED                 [ 57%]
-tests/test_e2e.py::test_executor_not_reachable_from_host PASSED          [ 59%]
-tests/test_e2e.py::test_executor_requires_service_token PASSED           [ 61%]
-tests/test_e2e.py::test_trino_engine_requires_partition_filter PASSED    [ 63%]
-tests/test_e2e.py::test_trino_engine_denies_other_schema PASSED          [ 64%]
-tests/test_e2e.py::test_trino_engine_denies_disabling_partition_filter PASSED [ 66%]
-tests/test_e2e.py::test_oracle_engine_denies_unggranted_table PASSED     [ 68%]
-tests/test_e2e.py::test_oracle_engine_denies_write PASSED                [ 70%]
-tests/test_e2e.py::test_audit_log_has_user_service_sql PASSED            [ 71%]
-tests/test_e2e.py::test_forbidden_access_is_audited PASSED               [ 73%]
-tests/test_e2e.py::test_rate_limit PASSED                                [ 75%]
-tests/test_e2e.py::test_verified_queries_match_compiled_metrics PASSED   [ 77%]
-tests/test_e2e.py::test_semantic_yaml_matches_catalog PASSED             [ 78%]
-tests/test_e2e.py::test_unknown_group_is_403 PASSED                      [ 80%]
-tests/test_e2e.py::test_seoul_role_sees_only_seoul_rows PASSED           [ 82%]
-tests/test_e2e.py::test_seoul_role_user_id_masked PASSED                 [ 84%]
-tests/test_e2e.py::test_seoul_role_cannot_see_users_table PASSED         [ 85%]
-tests/test_e2e.py::test_seoul_role_semantic_is_filtered PASSED           [ 87%]
-tests/test_e2e.py::test_highest_role_wins_with_two_groups PASSED         [ 89%]
-tests/test_e2e.py::test_ops_role_cannot_see_payouts PASSED               [ 91%]
-tests/test_e2e.py::test_finance_role_can_see_payouts PASSED              [ 92%]
-tests/test_e2e.py::test_role_is_recorded_in_audit_log PASSED             [ 94%]
-tests/test_e2e.py::test_executor_rejects_unknown_role PASSED             [ 96%]
-tests/test_e2e.py::test_db_enforces_seoul_account_directly PASSED        [ 98%]
-tests/test_e2e.py::test_db_enforces_ops_account_directly PASSED          [100%]
+tests/test_e2e.py::test_expired_token_is_401 PASSED                      [  4%]
+tests/test_e2e.py::test_other_service_address_is_403 PASSED              [  6%]
+tests/test_e2e.py::test_user_in_two_groups_can_use_both PASSED           [  7%]
+tests/test_e2e.py::test_tools_per_service PASSED                         [  9%]
+tests/test_e2e.py::test_search_finds_metric_and_example PASSED           [ 10%]
+tests/test_e2e.py::test_search_sees_only_own_service PASSED              [ 12%]
+tests/test_e2e.py::test_describe_merges_catalog_types_with_yaml_docs PASSED [ 13%]
+tests/test_e2e.py::test_query_metric_generates_partition_filter PASSED   [ 15%]
+tests/test_e2e.py::test_query_metric_with_join PASSED                    [ 16%]
+tests/test_e2e.py::test_query_metric_period_limit PASSED                 [ 18%]
+tests/test_e2e.py::test_query_metric_unknown_metric_lists_options PASSED [ 19%]
+tests/test_e2e.py::test_oracle_query_metric PASSED                       [ 21%]
+tests/test_e2e.py::test_trino_missing_partition_rejected_with_hint PASSED [ 22%]
+tests/test_e2e.py::test_trino_wide_range_rejected PASSED                 [ 24%]
+tests/test_e2e.py::test_trino_function_on_partition_column_is_resolved PASSED [ 25%]
+tests/test_e2e.py::test_trino_good_query_passes PASSED                   [ 27%]
+tests/test_e2e.py::test_trino_cte_and_join_pass PASSED                   [ 28%]
+tests/test_e2e.py::test_trino_other_service_table_rejected PASSED        [ 30%]
+tests/test_e2e.py::test_trino_non_select_rejected[DELETE FROM orders WHERE dt = '2026-12-01'] PASSED [ 31%]
+tests/test_e2e.py::test_trino_non_select_rejected[SET SESSION hive.query_partition_filter_required = false] PASSED [ 33%]
+tests/test_e2e.py::test_trino_non_select_rejected[SELECT 1 FROM orders WHERE dt = '2026-12-21'; SELECT 2] PASSED [ 34%]
+tests/test_e2e.py::test_trino_non_select_rejected[CREATE TABLE x AS SELECT 1 AS a] PASSED [ 36%]
+tests/test_e2e.py::test_result_rows_capped PASSED                        [ 37%]
+tests/test_e2e.py::test_oracle_all_partitions_rejected PASSED            [ 39%]
+tests/test_e2e.py::test_oracle_too_many_partitions_rejected PASSED       [ 40%]
+tests/test_e2e.py::test_oracle_pruned_partition_passes PASSED            [ 42%]
+tests/test_e2e.py::test_oracle_big_table_full_scan_rejected PASSED       [ 43%]
+tests/test_e2e.py::test_oracle_index_lookup_passes PASSED                [ 45%]
+tests/test_e2e.py::test_oracle_small_table_passes PASSED                 [ 46%]
+tests/test_e2e.py::test_oracle_unregistered_table_rejected PASSED        [ 48%]
+tests/test_e2e.py::test_only_gateway_is_published PASSED                 [ 50%]
+tests/test_e2e.py::test_executor_not_reachable_from_host PASSED          [ 51%]
+tests/test_e2e.py::test_executor_requires_service_token PASSED           [ 53%]
+tests/test_e2e.py::test_trino_engine_requires_partition_filter PASSED    [ 54%]
+tests/test_e2e.py::test_trino_engine_denies_other_schema PASSED          [ 56%]
+tests/test_e2e.py::test_trino_engine_denies_disabling_partition_filter PASSED [ 57%]
+tests/test_e2e.py::test_oracle_engine_denies_unggranted_table PASSED     [ 59%]
+tests/test_e2e.py::test_oracle_engine_denies_write PASSED                [ 60%]
+tests/test_e2e.py::test_audit_log_has_user_service_sql PASSED            [ 62%]
+tests/test_e2e.py::test_forbidden_access_is_audited PASSED               [ 63%]
+tests/test_e2e.py::test_rate_limit PASSED                                [ 65%]
+tests/test_e2e.py::test_verified_queries_match_compiled_metrics PASSED   [ 66%]
+tests/test_e2e.py::test_semantic_yaml_matches_catalog PASSED             [ 68%]
+tests/test_e2e.py::test_unknown_group_is_403 PASSED                      [ 69%]
+tests/test_e2e.py::test_seoul_role_sees_only_seoul_rows PASSED           [ 71%]
+tests/test_e2e.py::test_seoul_role_user_id_masked PASSED                 [ 72%]
+tests/test_e2e.py::test_seoul_role_cannot_see_users_table PASSED         [ 74%]
+tests/test_e2e.py::test_seoul_role_semantic_is_filtered PASSED           [ 75%]
+tests/test_e2e.py::test_highest_role_wins_with_two_groups PASSED         [ 77%]
+tests/test_e2e.py::test_ops_role_cannot_see_payouts PASSED               [ 78%]
+tests/test_e2e.py::test_finance_role_can_see_payouts PASSED              [ 80%]
+tests/test_e2e.py::test_role_is_recorded_in_audit_log PASSED             [ 81%]
+tests/test_e2e.py::test_executor_rejects_unknown_role PASSED             [ 83%]
+tests/test_e2e.py::test_db_enforces_seoul_account_directly PASSED        [ 84%]
+tests/test_e2e.py::test_db_enforces_ops_account_directly PASSED          [ 86%]
+tests/test_e2e.py::test_tttm_matching_rate_finds_planted_mismatch PASSED [ 87%]
+tests/test_e2e.py::test_tttm_filter_narrows_to_one_chamber PASSED        [ 89%]
+tests/test_e2e.py::test_tttm_filter_value_is_escaped PASSED              [ 90%]
+tests/test_e2e.py::test_tttm_filter_unknown_dimension_rejected PASSED    [ 92%]
+tests/test_e2e.py::test_tttm_overlap_catches_unstable_chamber PASSED     [ 93%]
+tests/test_e2e.py::test_tttm_raw_table_needs_partition PASSED            [ 95%]
+tests/test_e2e.py::test_tttm_eqp01_role_sees_only_eqp01 PASSED           [ 96%]
+tests/test_e2e.py::test_tttm_db_enforces_eqp01_account_directly PASSED   [ 98%]
+tests/test_e2e.py::test_tttm_eqp01_scope_is_told_to_llm PASSED           [100%]
 ```
 
 ## 그룹별 권한: 같은 질문, 다른 결과
@@ -291,4 +300,4 @@ OK    settlement.payouts
 | Hive 커넥터만 시험 | Iceberg 등 쓰는 커넥터의 EXPLAIN 출력 확인 |
 | 날짜 리터럴 SQL만 검사 | 바인드 변수가 있으면 Oracle 계획의 `KEY` 처리 필요 |
 | 컨테이너 시간대 UTC | 서비스 시간대 기준으로 "어제", "지난주" 계산 |
-| 검증된 질의 3개 | 서비스별로 자주 묻는 질문을 계속 쌓기 |
+| 검증된 질의 5개 | 서비스별로 자주 묻는 질문을 계속 쌓기 |

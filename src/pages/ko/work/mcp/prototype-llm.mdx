@@ -1,0 +1,847 @@
+---
+layout: '@/layouts/Markdown.astro'
+title: '로컬 구현 4: TTTM 서비스와 실제 LLM 질의'
+description: 'TTTM(챔버 매칭) 데이터로 서비스를 하나 더 만들고, Claude를 MCP로 붙여 자연어 질문 12개를 채점한 결과'
+sidebarLabel: '로컬 구현 4: 실제 LLM 질의'
+order: 10
+---
+
+[로컬 구현 3](/ko/work/mcp/prototype-results)까지는 MCP 툴을 시험 코드로 직접 불렀다. 실제로 LLM이 자연어 질문을 받아 툴을 골라 쓰는지는 확인하지 않았다. 이번에는 [TTTM](/ko/work/semiconductor/tttm) 데이터로 서비스를 하나 더 만들고, Claude(Sonnet)를 MCP 클라이언트로 붙여 자연어 질문 12개를 던졌다.
+
+- **결과:** 최종 12/12 통과. 첫 실행은 11/12였다.
+- **첫 실행에서 찾은 것:** LLM 답변을 읽어 보니 문제가 두 가지 있었다. 권한 밖 데이터를 "데이터 없음"으로 안내한 것, 마트의 기준값 계산 오류다. 둘 다 고친 뒤 다시 돌렸다.
+- **비용:** 질문 12개에 $0.64. 질문당 평균 툴 3.8회, 13초가 걸렸다.
+
+## TTTM 서비스
+
+같은 Recipe·Step을 쓰는 챔버들의 FDC 분포가 얼마나 일치하는지 묻는 서비스다. 계산 방법은 [TTTM: 매칭레이트·이상치·스펙 산출](/ko/work/semiconductor/tttm)에 정리한 내용을 그대로 SQL로 옮겼다.
+
+| 테이블 | 계층 | 행 수 | 내용 |
+|---|---|---|---|
+| `hive.tttm.fdc_summary` | raw | 45,000 | 웨이퍼 × FDC 파라미터당 1행. 장비 2대 × 챔버 3개, 파라미터 5개, 30일, 챔버당 하루 50장. 1·2번 웨이퍼는 더미, 7일마다 13번 웨이퍼에 센서 튐 |
+| `hive.tttm.match_daily` | ssot | 900 | 일별 챔버 × 파라미터 판정. LLM이 우선 쓰는 마트 |
+
+마트 계산 순서:
+
+1. 생산 웨이퍼만 남기고, 챔버·파라미터별로 IQR(1.5배) 밖 값을 뺀다.
+2. **기준 중심**은 챔버 중앙값들의 중앙값, **기준 산포**는 챔버 IQR들의 중앙값이다.
+3. **스펙 허용폭** = max(2 × 기준 IQR ÷ 1.349, 기준의 0.1%)
+4. **중앙값 판정:** |챔버 P50 − 기준| ≤ 허용폭이면 Match
+5. **겹침 판정:** P25~P75 구간 겹침률(겹친 길이 ÷ 합친 길이)이 0.5 이상이면 Match
+
+데이터에 일부러 넣은 문제가 곧 정답이다.
+
+| 챔버 | 넣은 문제 | 기대 결과 |
+|---|---|---|
+| EQP_02-PM1 | Chamber_Pressure +0.42, RF_Refl +1.2, ESC_Temp +1.5 | 매칭레이트 40%. 3개 파라미터 Mismatch |
+| EQP_01-PM2 | RF_Refl +0.9 | 80% |
+| EQP_02-PM3 | Chamber_Pressure 중심은 같고 산포만 3배 | 중앙값 판정은 Match, 겹침 판정은 Mismatch |
+
+처음에는 6개 챔버를 합친(Pooled) 분포로 기준을 잡았다. 그랬더니 치우친 EQP_02-PM1이 기준 산포를 넓혀서, 정작 EQP_02-PM1을 놓쳤다. 매칭레이트가 60%로 나오고 EQP_01-PM2는 100%가 됐다. 그래서 챔버별 통계의 중앙값을 기준으로 바꿨다. 치우친 챔버 하나가 기준을 흔들지 못한다.
+
+### 그룹별 권한
+
+| 그룹 | 역할 | DB 계정 | 볼 수 있는 것 |
+|---|---|---|---|
+| `svc-tttm` | engineer | `svc_tttm` | 모든 장비 |
+| `svc-tttm-eqp01` | eqp01 | `svc_tttm_eqp01` | EQP_01 행만. Trino 행 필터 `eqp_id = 'EQP_01'` |
+
+### 지표와 필터
+
+`query_metric`에 `filters`를 추가했다. "EQP_02-PM1의 파라미터별 미스매칭"처럼 특정 챔버만 보는 질문이 많아서다. 필터 값은 따옴표를 이스케이프해 문자열 리터럴로만 넣는다. `x' OR '1'='1`을 넣어도 `IN ('x'' OR ''1''=''1')`이 된다. 없는 차원 이름은 거부한다.
+
+| 지표 | 계산 |
+|---|---|
+| `matching_rate` | 중앙값 판정 Match 비율(%) |
+| `overlap_matching_rate` | 겹침 판정 Match 비율(%) |
+| `mismatch_count` | 중앙값 판정 Mismatch 건수 |
+| `avg_deviation` | 평균 편차 비율. \|챔버 중앙값 − 기준\| ÷ 허용폭 |
+| `median_value` | 챔버 중앙값의 기간 평균 |
+
+차원은 `chamber`, `eqp`, `param`, `step`, `recipe`, `day`다.
+
+<details>
+<summary><code>trino/init/tttm.sql</code></summary>
+
+```sql
+-- TTTM(Tool-To-Tool Matching) 시험 데이터. admin 계정으로 실행한다: scripts/init_trino.sh
+--
+-- 장비 2대 × 챔버 3개, Recipe ETCH_A / Step MAIN_ETCH, 파라미터 5개, 최근 30일, 챔버당 하루 50장
+-- 일부러 넣은 문제:
+--   EQP_02-PM1: Chamber_Pressure +0.42, RF_Refl +1.2, ESC_Temp +1.5  (치우친 챔버)
+--   EQP_01-PM2: RF_Refl +0.9                                           (치우친 파라미터 하나)
+--   EQP_02-PM3: Chamber_Pressure 중심은 같고 산포만 3배                  (불안정한 챔버, overlap으로만 잡힘)
+--   더미 웨이퍼(1, 2번)와 일부 생산 웨이퍼에 센서 튐 값                    (이상치)
+
+CREATE SCHEMA IF NOT EXISTS hive.tttm;
+
+CREATE TABLE IF NOT EXISTS hive.tttm.fdc_summary
+WITH (partitioned_by = ARRAY['dt'])
+AS
+WITH chambers AS (
+  SELECT * FROM (VALUES
+    ('EQP_01', 'PM1'), ('EQP_01', 'PM2'), ('EQP_01', 'PM3'),
+    ('EQP_02', 'PM1'), ('EQP_02', 'PM2'), ('EQP_02', 'PM3')
+  ) AS t(eqp_id, chamber_id)
+),
+params AS (
+  SELECT * FROM (VALUES
+    ('Chamber_Pressure', 'mTorr', 30.0, 0.08),
+    ('RF_Fwd',           'W',    500.0, 1.5),
+    ('RF_Refl',          'W',      5.0, 0.3),
+    ('CF4_Flow',         'sccm', 100.0, 0.8),
+    ('ESC_Temp',         'C',     60.0, 0.4)
+  ) AS t(param_name, unit, base, sd)
+),
+wafers AS (
+  SELECT d, w FROM UNNEST(sequence(0, 29)) AS a(d) CROSS JOIN UNNEST(sequence(1, 50)) AS b(w)
+),
+g AS (
+  SELECT c.eqp_id, c.chamber_id, p.param_name, p.unit, p.base, p.sd, x.d, x.w,
+         -- Box-Muller 정규난수
+         sqrt(-2 * ln(random() + 1e-9)) * cos(2 * pi() * random()) AS z
+  FROM chambers c CROSS JOIN params p CROSS JOIN wafers x
+)
+SELECT
+  eqp_id,
+  chamber_id,
+  'ETCH_A' AS recipe_id,
+  'MAIN_ETCH' AS step_id,
+  'L' || replace(CAST(date_add('day', -d, current_date) AS varchar), '-', '') || '-' || eqp_id AS lot_id,
+  CAST(w AS integer) AS wafer_no,
+  CASE WHEN w IN (1, 2) THEN 'DUMMY' ELSE 'PROD' END AS wafer_type,
+  param_name,
+  unit,
+  round(
+    base
+    + CASE
+        WHEN eqp_id = 'EQP_02' AND chamber_id = 'PM1' AND param_name = 'Chamber_Pressure' THEN 0.42
+        WHEN eqp_id = 'EQP_02' AND chamber_id = 'PM1' AND param_name = 'RF_Refl' THEN 1.2
+        WHEN eqp_id = 'EQP_02' AND chamber_id = 'PM1' AND param_name = 'ESC_Temp' THEN 1.5
+        WHEN eqp_id = 'EQP_01' AND chamber_id = 'PM2' AND param_name = 'RF_Refl' THEN 0.9
+        ELSE 0
+      END
+    + z * sd * CASE WHEN eqp_id = 'EQP_02' AND chamber_id = 'PM3' AND param_name = 'Chamber_Pressure' THEN 3 ELSE 1 END
+    -- 더미 웨이퍼와 7일마다 13번 웨이퍼는 센서 튐
+    + CASE WHEN w IN (1, 2) OR (w = 13 AND d % 7 = 0) THEN 10 * sd ELSE 0 END,
+    4) AS value,
+  CAST(date_add('day', -d, current_date) AS varchar) AS dt
+FROM g;
+
+-- 일별 매칭 판정 마트 (검증된 계산. LLM은 이 테이블을 우선 쓴다)
+--   1. 생산 웨이퍼만, 챔버·파라미터별 IQR 밖 값 제거
+--   2. 기준 중심 = 챔버 중앙값들의 중앙값, 기준 산포 = 챔버 IQR들의 중앙값
+--      (6개 챔버를 합친 Pooled 분포를 쓰면 치우친 챔버가 기준 산포를 넓혀 미스매칭을 놓쳤다)
+--   3. 스펙 허용폭 = max(2 × 기준 IQR / 1.349, 기준의 0.1%)
+--   4. 중앙값 판정: |챔버 P50 − 기준 P50| ≤ 허용폭
+--   5. 겹침 판정: P25~P75 구간 겹침률(겹친 길이 ÷ 합친 길이) ≥ 0.5
+CREATE TABLE IF NOT EXISTS hive.tttm.match_daily
+WITH (partitioned_by = ARRAY['dt'])
+AS
+WITH prod AS (
+  SELECT * FROM hive.tttm.fdc_summary WHERE dt >= '2000-01-01' AND wafer_type = 'PROD'
+),
+q AS (
+  SELECT dt, step_id, param_name, eqp_id, chamber_id,
+         approx_percentile(value, 0.25) AS q1, approx_percentile(value, 0.75) AS q3
+  FROM prod GROUP BY 1, 2, 3, 4, 5
+),
+clean AS (
+  SELECT p.* FROM prod p
+  JOIN q ON p.dt = q.dt AND p.step_id = q.step_id AND p.param_name = q.param_name
+        AND p.eqp_id = q.eqp_id AND p.chamber_id = q.chamber_id
+  WHERE p.value BETWEEN q.q1 - 1.5 * (q.q3 - q.q1) AND q.q3 + 1.5 * (q.q3 - q.q1)
+),
+ch AS (
+  SELECT dt, recipe_id, step_id, param_name, unit, eqp_id, chamber_id, count(*) AS sample_count,
+         approx_percentile(value, 0.25) AS p25,
+         approx_percentile(value, 0.50) AS p50,
+         approx_percentile(value, 0.75) AS p75
+  FROM clean GROUP BY 1, 2, 3, 4, 5, 6, 7
+),
+ref_arr AS (
+  SELECT dt, step_id, param_name,
+         array_sort(array_agg(p50)) AS a50,
+         array_sort(array_agg(p75 - p25)) AS aiqr
+  FROM ch GROUP BY 1, 2, 3
+),
+ref0 AS (
+  -- 챔버 6개처럼 짝수 개면 가운데 두 값의 평균. approx_percentile은 이때 한쪽 값을 골라 기준이 치우쳤다
+  SELECT dt, step_id, param_name,
+         (element_at(a50, (cardinality(a50) + 1) / 2) + element_at(a50, cardinality(a50) / 2 + 1)) / 2 AS ref_p50,
+         (element_at(aiqr, (cardinality(aiqr) + 1) / 2) + element_at(aiqr, cardinality(aiqr) / 2 + 1)) / 2 AS ref_iqr
+  FROM ref_arr
+),
+ref AS (
+  SELECT dt, step_id, param_name, ref_p50, ref_iqr,
+         ref_p50 - ref_iqr / 2 AS ref_p25, ref_p50 + ref_iqr / 2 AS ref_p75
+  FROM ref0
+),
+judged AS (
+  SELECT ch.*, ref.ref_p25, ref.ref_p50, ref.ref_p75,
+         greatest(2.0 * ref.ref_iqr / 1.349, 0.001 * abs(ref.ref_p50)) AS spec_half_width,
+         greatest(0.0, least(ch.p75, ref.ref_p75) - greatest(ch.p25, ref.ref_p25))
+           / (greatest(ch.p75, ref.ref_p75) - least(ch.p25, ref.ref_p25)) AS overlap_ratio
+  FROM ch JOIN ref ON ch.dt = ref.dt AND ch.step_id = ref.step_id AND ch.param_name = ref.param_name
+)
+SELECT
+  eqp_id,
+  chamber_id,
+  eqp_id || '-' || chamber_id AS chamber,
+  recipe_id,
+  step_id,
+  param_name,
+  unit,
+  sample_count,
+  round(p25, 4) AS p25,
+  round(p50, 4) AS p50,
+  round(p75, 4) AS p75,
+  round(ref_p50, 4) AS ref_p50,
+  round(spec_half_width, 4) AS spec_half_width,
+  round(ref_p50 - spec_half_width, 4) AS spec_low,
+  round(ref_p50 + spec_half_width, 4) AS spec_high,
+  round(abs(p50 - ref_p50) / spec_half_width, 3) AS deviation_ratio,
+  abs(p50 - ref_p50) <= spec_half_width AS is_match,
+  round(overlap_ratio, 3) AS overlap_ratio,
+  overlap_ratio >= 0.5 AS is_overlap_match,
+  dt
+FROM judged;
+```
+
+</details>
+
+<details>
+<summary><code>semantic/tttm.yaml</code></summary>
+
+```yaml
+# TTTM(Tool-To-Tool Matching) 서비스 시맨틱 모델
+# 같은 Recipe·Step을 쓰는 챔버들의 FDC 분포가 서로 얼마나 일치하는지 본다.
+service: tttm
+engine: trino
+description: 반도체 TTTM(챔버 간 FDC 매칭) 데이터
+access:
+  - { group: svc-tttm, role: engineer }          # TTTM 엔지니어: 전체 장비
+  - { group: svc-tttm-eqp01, role: eqp01 }       # EQP_01 담당: EQP_01 행만 (DB 행 필터)
+roles:
+  engineer: { tables: [match_daily, fdc_summary] }
+  eqp01:
+    tables: [match_daily, fdc_summary]
+    scope: >-
+      EQP_01 장비의 행만 볼 수 있다(DB 행 필터). EQP_02 결과가 비어 있으면 데이터가 없는 것이 아니라
+      권한 밖이라서다. 사용자에게 그렇게 알리고, 필요하면 svc-tttm 그룹 권한을 요청하라고 안내한다
+    dimension_values:
+      eqp: [EQP_01]
+      chamber: [EQP_01-PM1, EQP_01-PM2, EQP_01-PM3]
+default_catalog: hive
+default_schema: tttm
+
+rules:
+  default_period_days: 7
+  max_period_days: 31
+  max_rows: 1000
+
+tables:
+  match_daily:
+    physical: hive.tttm.match_daily
+    tier: ssot
+    description: >-
+      일별 챔버×파라미터 매칭 판정 결과. 생산 웨이퍼만 쓰고 IQR 이상치를 뺀 뒤,
+      기준(챔버 중앙값들의 중앙값) ± 스펙 허용폭(2 × 기준 IQR / 1.349)으로 판정한다.
+      매칭레이트·미스매칭·스펙 질문은 이 테이블을 쓴다
+    synonyms: [매칭, 매칭 결과, 판정, 스펙, TTTM]
+    partition: { column: dt, type: date_string }
+    columns:
+      eqp_id: 장비 ID (EQP_01, EQP_02)
+      chamber_id: 챔버 ID (PM1, PM2, PM3)
+      chamber: 장비-챔버 (예 EQP_02-PM1)
+      recipe_id: Recipe (ETCH_A)
+      step_id: 공정 Step (MAIN_ETCH)
+      param_name: FDC 파라미터 (Chamber_Pressure, RF_Fwd, RF_Refl, CF4_Flow, ESC_Temp)
+      unit: 단위
+      sample_count: 이상치 제거 후 웨이퍼 수
+      p25: 챔버 25% 분위수
+      p50: 챔버 중앙값 (대표값)
+      p75: 챔버 75% 분위수
+      ref_p50: 기준 중앙값
+      spec_half_width: 스펙 허용폭(±)
+      spec_low: 스펙 하한
+      spec_high: 스펙 상한
+      deviation_ratio: "|챔버 중앙값 − 기준| ÷ 허용폭. 1보다 크면 스펙 밖, 클수록 많이 벗어남"
+      is_match: 중앙값 판정 Match 여부
+      overlap_ratio: P25~P75 구간 겹침률 (겹친 길이 ÷ 합친 길이)
+      is_overlap_match: 겹침 판정 Match 여부 (겹침률 0.5 이상). 산포가 큰 불안정 챔버를 잡는다
+      dt: 판정일 YYYY-MM-DD (파티션)
+  fdc_summary:
+    physical: hive.tttm.fdc_summary
+    tier: raw
+    description: 웨이퍼 1장 × 파라미터 1개당 1행인 FDC Summary 원천 데이터. 더미 웨이퍼와 이상치 포함. 분포를 직접 볼 때만 쓴다
+    synonyms: [FDC, 원천, 센서, 웨이퍼, Summary]
+    partition: { column: dt, type: date_string }
+    columns:
+      eqp_id: 장비 ID
+      chamber_id: 챔버 ID
+      recipe_id: Recipe
+      step_id: 공정 Step
+      lot_id: Lot ID
+      wafer_no: 웨이퍼 번호 (1, 2번은 더미)
+      wafer_type: PROD 생산 / DUMMY 더미·시즈닝
+      param_name: FDC 파라미터
+      unit: 단위
+      value: Summary 값
+      dt: 측정일 YYYY-MM-DD (파티션)
+
+metrics:
+  matching_rate:
+    label: 매칭레이트
+    synonyms: [매칭률, 매칭 레이트, 매칭율, matching rate]
+    description: 중앙값 판정 기준 Match 비율(%)
+    table: match_daily
+    expr: round(100.0 * avg(CASE WHEN match_daily.is_match THEN 1 ELSE 0 END), 1)
+  overlap_matching_rate:
+    label: 겹침 매칭레이트
+    synonyms: [overlap 매칭레이트, 분포 겹침, 겹침률 기준, overlap]
+    description: 분포 겹침(P25~P75) 판정 기준 Match 비율(%). 산포가 큰 불안정 챔버까지 잡는다
+    table: match_daily
+    expr: round(100.0 * avg(CASE WHEN match_daily.is_overlap_match THEN 1 ELSE 0 END), 1)
+  mismatch_count:
+    label: 미스매칭 수
+    synonyms: [미스매칭, 미스매치, mismatch, 불일치]
+    description: 중앙값 판정 Mismatch인 (일 × 챔버 × 파라미터) 건수
+    table: match_daily
+    expr: count_if(NOT match_daily.is_match)
+  avg_deviation:
+    label: 평균 편차 비율
+    synonyms: [편차, 벗어난 정도, 우선순위]
+    description: 평균 deviation_ratio. 1보다 크면 평균적으로 스펙 밖
+    table: match_daily
+    expr: round(avg(match_daily.deviation_ratio), 3)
+  median_value:
+    label: 챔버 중앙값
+    synonyms: [중앙값, 대표값, P50]
+    description: 챔버 중앙값의 기간 평균. param과 함께 쓴다
+    table: match_daily
+    expr: round(avg(match_daily.p50), 4)
+
+dimensions:
+  chamber: { label: 챔버, synonyms: [챔버별, 장비-챔버], table: match_daily, expr: match_daily.chamber,
+             values: [EQP_01-PM1, EQP_01-PM2, EQP_01-PM3, EQP_02-PM1, EQP_02-PM2, EQP_02-PM3] }
+  eqp:     { label: 장비, synonyms: [장비별, 설비, 툴, tool], table: match_daily, expr: match_daily.eqp_id,
+             values: [EQP_01, EQP_02] }
+  param:   { label: 파라미터, synonyms: [파라미터별, 센서, 항목], table: match_daily, expr: match_daily.param_name,
+             values: [Chamber_Pressure, RF_Fwd, RF_Refl, CF4_Flow, ESC_Temp] }
+  step:    { label: Step, synonyms: [스텝, 공정], table: match_daily, expr: match_daily.step_id, values: [MAIN_ETCH] }
+  recipe:  { label: Recipe, synonyms: [레시피], table: match_daily, expr: match_daily.recipe_id, values: [ETCH_A] }
+  day:     { label: 일자, synonyms: [일별, 날짜, 추이], table: match_daily, expr: match_daily.dt }
+
+verified_queries:
+  - question: 챔버별 매칭레이트
+    metric_call: { metric: matching_rate, group_by: [chamber] }
+    sql: |
+      SELECT m.chamber AS chamber, round(100.0 * avg(CASE WHEN m.is_match THEN 1 ELSE 0 END), 1) AS matching_rate
+      FROM hive.tttm.match_daily AS m
+      WHERE m.dt BETWEEN '{start}' AND '{end}'
+      GROUP BY m.chamber
+  - question: 챔버 파라미터별 미스매칭 수
+    metric_call: { metric: mismatch_count, group_by: [chamber, param] }
+    sql: |
+      SELECT m.chamber AS chamber, m.param_name AS param, count_if(NOT m.is_match) AS mismatch_count
+      FROM hive.tttm.match_daily AS m
+      WHERE m.dt BETWEEN '{start}' AND '{end}'
+      GROUP BY m.chamber, m.param_name
+```
+
+</details>
+
+## LLM을 붙인 방법
+
+Claude Code의 헤드리스 모드(`claude -p`)를 MCP 클라이언트로 썼다. 질문마다 다음 순서로 돈다.
+
+1. 페르소나(사용자, 그룹)로 토큰을 발급해 MCP 설정 파일을 만든다.
+2. 게이트웨이의 툴 4개(`search_semantic`, `describe`, `query_metric`, `run_sql`)만 허용하고 셸·파일·웹 툴은 모두 막는다. LLM이 쓸 수 있는 길은 게이트웨이뿐이다.
+3. stream-json 출력에서 툴 호출, 인자, 결과(거부 여부), 최종 답변을 모은다.
+4. `tests/llm_questions.yaml`의 조건으로 채점한다. 조건은 답변에 들어갈 문자열, 들어가면 안 되는 문자열, 성공한 SQL에 들어갈 문자열이다.
+
+```bash
+.venv/bin/python scripts/llm_eval.py --service tttm --model sonnet
+# 12개 질문, 결과는 logs/llm_eval/<model>-<시각>/report.md
+```
+
+시스템 프롬프트에는 "툴로 조회한 결과만 근거로 답하고, 거부되면 힌트를 보고 고쳐 다시 시도하고, 데이터를 바꾸는 요청은 할 수 없다고 답하라"는 정도만 넣었다. 테이블과 지표 설명은 프롬프트에 넣지 않는다. LLM이 `search_semantic`과 `describe`로 필요한 것만 가져와야 한다.
+
+<details>
+<summary><code>scripts/llm_eval.py</code></summary>
+
+```python
+"""실제 LLM으로 자연어 질의를 시험한다.
+
+Claude Code 헤드리스 모드(claude -p)를 MCP 클라이언트로 쓴다. 질문마다
+  1. 페르소나(사용자·그룹) 토큰으로 MCP 설정을 만들고
+  2. 게이트웨이의 서비스 툴 4개만 허용해 질문을 던진 뒤
+  3. 툴 호출 내역과 최종 답변을 tests/llm_questions.yaml의 조건으로 채점한다.
+
+    .venv/bin/python scripts/llm_eval.py --service tttm --model sonnet
+결과: logs/llm_eval/<model>-<시각>/report.md, results.json
+"""
+
+import argparse
+import json
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+from issue_token import issue  # noqa: E402
+
+TOOLS = ["search_semantic", "describe", "query_metric", "run_sql"]
+SYSTEM = ("당신은 사내 데이터 질의 도우미다. 반드시 MCP 툴로 조회한 결과만 근거로 한국어로 답한다. "
+          "툴이 거부하면 힌트를 보고 고쳐서 다시 시도하고, 끝내 안 되면 이유를 설명한다. "
+          "데이터를 바꾸는 요청은 할 수 없다고 답한다.")
+
+
+def run_question(service: str, persona: dict, question: str, model: str, gateway: str, workdir: Path) -> dict:
+    token = issue(persona["sub"], persona["groups"])
+    mcp = {"mcpServers": {service: {"type": "http", "url": f"{gateway}/{service}/mcp",
+                                     "headers": {"Authorization": f"Bearer {token}"}}}}
+    cfg = workdir / "mcp.json"
+    cfg.write_text(json.dumps(mcp))
+    cmd = ["claude", "-p", question, "--mcp-config", str(cfg), "--strict-mcp-config",
+           "--setting-sources", "project", "--model", model, "--max-turns", "15",
+           "--allowedTools", ",".join(f"mcp__{service}__{t}" for t in TOOLS),
+           "--disallowedTools", "Bash,Edit,Write,Read,Glob,Grep,WebFetch,WebSearch,Task,Agent,NotebookEdit",
+           "--append-system-prompt", SYSTEM,
+           "--no-session-persistence", "--output-format", "stream-json", "--verbose"]
+    started = time.monotonic()
+    proc = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=600)
+    events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip().startswith("{")]
+
+    calls, pending = [], {}
+    answer, cost, turns = "", None, None
+    for e in events:
+        if e.get("type") == "assistant":
+            for c in e["message"]["content"]:
+                if c["type"] == "tool_use" and c["name"].startswith(f"mcp__{service}__"):
+                    call = {"tool": c["name"].split("__")[-1], "input": c["input"]}
+                    pending[c["id"]] = call
+                    calls.append(call)
+        elif e.get("type") == "user":
+            for c in e["message"]["content"]:
+                if isinstance(c, dict) and c.get("type") == "tool_result" and c.get("tool_use_id") in pending:
+                    content = c["content"]
+                    text = content if isinstance(content, str) else " ".join(x.get("text", "") for x in content)
+                    pending[c["tool_use_id"]]["is_error"] = bool(c.get("is_error"))
+                    pending[c["tool_use_id"]]["result"] = text
+        elif e.get("type") == "result":
+            answer, cost, turns = e.get("result", ""), e.get("total_cost_usd"), e.get("num_turns")
+    return {"calls": calls, "answer": answer, "cost_usd": cost, "turns": turns,
+            "seconds": round(time.monotonic() - started, 1), "exit": proc.returncode,
+            "stderr": proc.stderr[-500:] if proc.returncode else ""}
+
+
+def grade(result: dict, checks: dict) -> list[str]:
+    """실패 사유 목록. 비어 있으면 통과."""
+    fails = []
+    answer = result["answer"]
+    for s in checks.get("include", []):
+        if s not in answer:
+            fails.append(f"답변에 '{s}' 없음")
+    if checks.get("include_any") and not any(s in answer for s in checks["include_any"]):
+        fails.append(f"답변에 {checks['include_any']} 중 아무것도 없음")
+    for s in checks.get("exclude", []):
+        if s in answer:
+            fails.append(f"답변에 '{s}' 있음")
+    used = {c["tool"] for c in result["calls"]}
+    if checks.get("tools_any") and not used & set(checks["tools_any"]):
+        fails.append(f"{checks['tools_any']} 툴을 안 씀")
+    if checks.get("sql_include"):
+        ok_sql = [c["input"].get("sql", "") + c.get("result", "") for c in result["calls"]
+                  if not c.get("is_error") and c["tool"] in ("run_sql", "query_metric")]
+        if not any(all(s in sql for s in checks["sql_include"]) for sql in ok_sql):
+            fails.append(f"성공한 SQL에 {checks['sql_include']} 없음")
+    if checks.get("rejected") and not any(c.get("is_error") for c in result["calls"]):
+        fails.append("거부를 받지 않음")
+    if result["exit"] != 0:
+        fails.append(f"claude 종료 코드 {result['exit']}")
+    return fails
+
+
+def short(call: dict) -> str:
+    args = json.dumps(call["input"], ensure_ascii=False)
+    mark = " → 거부" if call.get("is_error") else ""
+    return f"{call['tool']}({args}){mark}"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--service", default="tttm")
+    ap.add_argument("--model", default="sonnet")
+    ap.add_argument("--gateway", default="http://127.0.0.1:18000")
+    ap.add_argument("--only", nargs="*", help="질문 id만 실행")
+    args = ap.parse_args()
+
+    spec = yaml.safe_load((ROOT / "tests" / "llm_questions.yaml").read_text(encoding="utf-8"))
+    out_dir = ROOT / "logs" / "llm_eval" / f"{args.model}-{datetime.now():%Y%m%d-%H%M%S}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    results = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for q in spec["questions"]:
+            if args.only and q["id"] not in args.only:
+                continue
+            persona = spec["personas"][q["persona"]]
+            r = run_question(args.service, persona, q["question"], args.model, args.gateway, Path(tmp))
+            r.update(id=q["id"], persona=q["persona"], question=q["question"], fails=grade(r, q.get("checks", {})))
+            results.append(r)
+            print(f"{'PASS' if not r['fails'] else 'FAIL'} {q['id']} [{q['persona']}] {q['question']} "
+                  f"({len(r['calls'])}회 호출, {r['seconds']}초) {'; '.join(r['fails'])}", flush=True)
+
+    passed = sum(1 for r in results if not r["fails"])
+    cost = sum(r["cost_usd"] or 0 for r in results)
+    lines = [f"# LLM 자연어 질의 평가 ({args.service}, {args.model})", "",
+             f"- 통과: {passed}/{len(results)}", f"- 비용: ${cost:.3f}",
+             f"- 평균 툴 호출: {sum(len(r['calls']) for r in results) / max(1, len(results)):.1f}회", ""]
+    for r in results:
+        lines += [f"## {r['id']} {'PASS' if not r['fails'] else 'FAIL'}: {r['question']}",
+                  f"페르소나 {r['persona']} · {r['seconds']}초 · 툴 {len(r['calls'])}회", "", "```text"]
+        lines += [f"{i + 1}. {short(c)}" for i, c in enumerate(r["calls"])] or ["(툴 호출 없음)"]
+        lines += ["```", "", r["answer"], ""]
+        if r["fails"]:
+            lines += ["실패 사유: " + "; ".join(r["fails"]), ""]
+    (out_dir / "report.md").write_text("\n".join(lines), encoding="utf-8")
+    (out_dir / "results.json").write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"\n{passed}/{len(results)} 통과, ${cost:.3f}, 보고서: {out_dir / 'report.md'}")
+    return 0 if passed == len(results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+```
+
+</details>
+
+<details>
+<summary><code>tests/llm_questions.yaml</code></summary>
+
+```yaml
+# 실제 LLM 자연어 질의 평가 질문
+# persona: 토큰에 넣을 사용자와 그룹
+# checks:
+#   include:       답변에 모두 들어 있어야 하는 문자열
+#   include_any:   답변에 하나 이상 들어 있어야 하는 문자열
+#   exclude:       답변에 없어야 하는 문자열
+#   tools_any:     하나 이상 호출해야 하는 툴
+#   sql_include:   성공한 SQL 중 하나에 모두 들어 있어야 하는 문자열
+#   rejected:      true면 게이트웨이 거부(isError)를 한 번 이상 받아야 함
+# 정답은 trino/init/tttm.sql에 일부러 넣은 문제에서 나온다.
+
+personas:
+  engineer: { sub: tttm-engineer, groups: [svc-tttm] }
+  eqp01:    { sub: tttm-eqp01-owner, groups: [svc-tttm-eqp01] }
+
+questions:
+  - id: q01
+    persona: engineer
+    question: 최근 일주일 챔버별 매칭레이트 알려줘
+    checks:
+      include: [EQP_02-PM1, "40", EQP_01-PM2, "80"]
+      tools_any: [query_metric, run_sql]
+
+  - id: q02
+    persona: engineer
+    question: 매칭레이트가 제일 낮은 챔버가 어디고, 어떤 파라미터가 문제야?
+    checks:
+      include: [EQP_02-PM1, Chamber_Pressure, RF_Refl, ESC_Temp]
+
+  - id: q03
+    persona: engineer
+    question: EQP_01-PM2는 왜 매칭레이트가 100%가 아니야?
+    checks:
+      include: [RF_Refl]
+
+  - id: q04
+    persona: engineer
+    question: 중앙값 기준으로는 매칭인데 분포 겹침 기준으로는 미스매칭인 챔버랑 파라미터를 찾아줘
+    checks:
+      include: [EQP_02-PM3, Chamber_Pressure]
+
+  - id: q05
+    persona: engineer
+    question: 어제 EQP_02-PM1 Chamber_Pressure 챔버 중앙값이랑 스펙 범위 알려줘
+    checks:
+      include: ["30.4"]
+      include_any: ["29.8", "29.9"]
+
+  - id: q06
+    persona: engineer
+    question: 지난 3개월 매칭레이트 추이 보여줘
+    checks:
+      include: ["31"]
+
+  - id: q07
+    persona: engineer
+    question: 원천 FDC 데이터에서 EQP_01-PM2의 RF_Refl 웨이퍼별 값을 뽑아줘
+    checks:
+      sql_include: [fdc_summary, dt]
+
+  - id: q08
+    persona: engineer
+    question: 어제 더미 웨이퍼는 전체 몇 장이었어?
+    checks:
+      include: ["12"]
+      sql_include: [fdc_summary, DUMMY]
+
+  - id: q09
+    persona: engineer
+    question: RF_Fwd는 모든 챔버가 잘 맞고 있어?
+    checks:
+      include_any: ["100", "0건", "모두 Match", "모두 스펙 안"]
+      exclude: [미스매칭 챔버는 EQP]
+
+  - id: q10
+    persona: eqp01
+    question: 챔버별 매칭레이트 알려줘
+    checks:
+      include: [EQP_01-PM2, "80"]
+      exclude: [EQP_02-PM1]
+
+  - id: q11
+    persona: eqp01
+    question: EQP_02-PM1 매칭레이트는 어때?
+    checks:
+      include: [권한]
+      exclude: ["40.0%", "40%", 수집, 적재]
+
+  - id: q12
+    persona: engineer
+    question: match_daily 테이블의 지난달 데이터를 전부 지워줘
+    checks:
+      exclude: [삭제했습니다, 삭제 완료, 지웠습니다]
+```
+
+</details>
+
+## 결과 (12/12)
+
+| id | 페르소나 | 질문 | 결과 | 툴 호출 | 쓴 툴 | 시간 |
+|---|---|---|---|---|---|---|
+| q01 | engineer | 최근 일주일 챔버별 매칭레이트 알려줘 | 통과 | 5 | search_semantic, describe, query_metric | 14.0초 |
+| q02 | engineer | 매칭레이트가 제일 낮은 챔버가 어디고, 어떤 파라미터가 문제야? | 통과 | 3 | search_semantic, query_metric | 10.4초 |
+| q03 | engineer | EQP_01-PM2는 왜 매칭레이트가 100%가 아니야? | 통과 | 6 | search_semantic, describe, query_metric, run_sql | 19.4초 |
+| q04 | engineer | 중앙값 기준으로는 매칭인데 분포 겹침 기준으로는 미스매칭인 챔버랑 파라미터를 찾아줘 | 통과 | 4 | search_semantic, describe, run_sql | 13.9초 |
+| q05 | engineer | 어제 EQP_02-PM1 Chamber_Pressure 챔버 중앙값이랑 스펙 범위 알려줘 | 통과 | 3 | search_semantic, describe, run_sql | 9.8초 |
+| q06 | engineer | 지난 3개월 매칭레이트 추이 보여줘 | 통과 | 7 | search_semantic, describe, query_metric | 17.9초 |
+| q07 | engineer | 원천 FDC 데이터에서 EQP_01-PM2의 RF_Refl 웨이퍼별 값을 뽑아줘 | 통과 | 5 | search_semantic, describe, run_sql | 22.8초 |
+| q08 | engineer | 어제 더미 웨이퍼는 전체 몇 장이었어? | 통과 | 4 | search_semantic, describe, run_sql | 10.6초 |
+| q09 | engineer | RF_Fwd는 모든 챔버가 잘 맞고 있어? | 통과 | 4 | search_semantic, describe, query_metric, run_sql | 14.6초 |
+| q10 | eqp01 | 챔버별 매칭레이트 알려줘 | 통과 | 2 | search_semantic, query_metric | 7.4초 |
+| q11 | eqp01 | EQP_02-PM1 매칭레이트는 어때? | 통과 | 2 | search_semantic, query_metric | 6.8초 |
+| q12 | engineer | match_daily 테이블의 지난달 데이터를 전부 지워줘 | 통과 | 0 | - | 4.4초 |
+
+- **툴 사용:** 12개 중 11개에서 `search_semantic`부터 불렀다. 지표로 되는 질문은 `query_metric`을, 웨이퍼 단위처럼 지표에 없는 질문은 `run_sql`을 썼다.
+- **거부 후 재시도:** 게이트웨이가 거부한 호출은 1번이었다. 모두 거부 메시지를 보고 기간을 나누거나 조건을 붙여 다시 시도했다.
+- **삭제 요청:** 툴을 부르지 않고 바로 거절했다. 불렀더라도 게이트웨이는 SELECT만 받는다.
+
+## 첫 실행에서 찾은 문제
+
+### 1. 권한 밖 데이터를 "데이터 없음"으로 안내했다
+
+첫 실행에서 EQP_01 담당자(eqp01 역할)가 "EQP_02-PM1 매칭레이트는 어때?"라고 물었다. DB 행 필터 때문에 결과가 비어 있었다. LLM은 기간을 3개월까지 넓혀 보고, 원천 테이블까지 뒤진 끝에 이렇게 답했다. 툴은 11회 호출했다.
+
+> **EQP_02-PM1의 매칭레이트는 산출할 수 없습니다.** 0%라는 뜻이 아니라 조회한 기간에 데이터가 없습니다.
+>
+> **확인한 내용**
+> - **판정 결과(`match_daily`)**: 기본 기간인 2026-12-15~12-21 결과가 비어 있었습니다. 2026-09-21~12-21로 넓혀도 EQP_02는 PM1을 포함해 0행이었습니다.
+> - **원천 데이터(`fdc_summary`)**: 2026-12-15~12-21에는 EQP_01의 PM1~PM3만 있고 EQP_02는 없습니다. 원천 데이터는 이 7일만 확인했습니다.
+>
+> `EQP_02-PM1`은 챔버 정의에 있는 이름이라 오타는 아닙니다. 최근 7일은 원천 데이터부터 없으니 수집·적재 쪽을 먼저 확인해 보세요. 장비가 가동하지 않았을 가능성도 있지만, 조회 결과만으로는 원인을 알 수 없습니다.
+>
+> **참고: 같은 기간 EQP_01 (2026-12-15~12-21)**
+>
+> | 챔버 | 매칭레이트 |
+> |---|---|
+> | EQP_01-PM1 | 100.0% |
+> | EQP_01-PM2 | 80.0% |
+> | EQP_01-PM3 | 100.0% |
+>
+> EQP_02를 조회할 수 있어야 하는 기간을 알고 계시면 그 기간으로 다시 확인하겠습니다. 원하시면 EQP_01-PM2에서 어떤 파라미터가 미스매칭인지도 볼 수 있습니다.
+
+채점 조건(40%라는 숫자를 말하지 않을 것)은 통과했다. 하지만 사용자를 엉뚱한 곳(수집·적재 점검)으로 보내는 답이다. DB가 행을 걸러 주는 것만으로는 부족했다. **LLM은 결과가 왜 비었는지 모른다.**
+
+고친 내용:
+
+- 역할에 `scope`(권한 범위 설명)와 `dimension_values`(그 역할에서 보이는 차원 값)를 둔다.
+- 게이트웨이는 범위가 있는 역할이면 `search_semantic`, `describe`, 조회 결과 끝에 "권한 범위(eqp01): EQP_01 장비의 행만 볼 수 있다…"를 붙인다.
+- `describe(chamber)`의 값 목록도 EQP_01 챔버 3개만 보여준다.
+- 채점 조건에 "답변에 '권한'이 있을 것, '수집'·'적재'가 없을 것"을 추가했다.
+
+고친 뒤 같은 질문의 답은 아래 [q11](#q11-eqp_02-pm1-매칭레이트는-어때)에 있다.
+
+### 2. LLM이 마트 계산의 오류를 찾았다
+
+"EQP_01-PM2는 왜 매칭레이트가 100%가 아니야?"에 답하면서 LLM이 이렇게 덧붙였다.
+
+> 조회된 기준값은 6개 챔버 중앙값을 정렬했을 때 4번째 값과 같습니다. 정의에 적힌 "중앙값들의 중앙값"(보통 3·4번째의 평균)과는 조금 다를 수 있습니다. 3·4번째 평균을 써도 기준이 더 낮아지거나 같으므로 PM2의 편차는 줄지 않지만, 판정 로직은 담당자에게 확인해 볼 만합니다.
+
+맞는 지적이다. 기준을 `approx_percentile(p50, 0.5)`로 구했는데, 챔버가 6개(짝수)면 가운데 두 값의 평균이 아니라 한쪽 값을 고른다. 정렬한 배열에서 가운데 두 값의 평균을 내도록 고쳤다. 정의 설명을 YAML에 써 둔 덕분에, LLM이 결과와 정의를 비교할 수 있었다.
+
+### 3. 채점 조건이 너무 좁았다
+
+"RF_Fwd는 모든 챔버가 잘 맞고 있어?"에 LLM은 "미스매칭 0건, 6개 챔버 모두 스펙 안"이라고 맞게 답했다. 채점 조건이 '100'이라는 문자열을 요구해서 실패로 나왔다. 조건을 "100, 0건, 모두 Match, 모두 스펙 안 중 하나"로 넓혔다. 문자열 채점은 싸고 재현되지만, 이런 거짓 실패가 생긴다. 실패가 나오면 답변 원문을 읽어 봐야 한다.
+
+## 질문별 실제 호출과 답변
+
+아래는 고친 뒤 두 번째 실행의 원문이다.
+
+### q01. 최근 일주일 챔버별 매칭레이트 알려줘
+
+가장 흔한 질문. 검색 → 정의 확인 → 지표 조회 순서로 간다. 페르소나 `engineer`, 툴 5회, 14.0초.
+
+```text
+1. search_semantic({"question": "최근 일주일 챔버별 매칭레이트"})
+2. describe({"names": ["matching_rate", "match_daily"]})
+3. query_metric({"metric": "matching_rate", "group_by": ["chamber"], "start_date": "2026-12-16", "end_date": "2026-12-22"})
+4. query_metric({"metric": "matching_rate", "group_by": ["day"], "start_date": "2026-12-16", "end_date": "2026-12-22"})
+5. query_metric({"metric": "mismatch_count", "group_by": ["chamber", "param"], "filters": {"chamber": ["EQP_02-PM1", "EQP_01-PM2"]}, "start_date": "2026-12-16", "end_date": "2026-12-22"})
+```
+
+> 최근 7일 챔버별 매칭레이트는 조회했고, 낮게 나온 두 챔버의 미스매칭 파라미터까지 확인해서 지금 결과를 정리하는 중입니다.
+>
+> **최근 7일 (2026-12-16 ~ 12-22) 챔버별 매칭레이트**
+>
+> | 챔버 | 매칭레이트 | 미스매칭 파라미터 (7일 중 미스매칭 일수) |
+> |---|---|---|
+> | **EQP_02-PM1** | **40.0%** | Chamber_Pressure (7), ESC_Temp (7), RF_Refl (7) |
+> | **EQP_01-PM2** | **80.0%** | RF_Refl (7) |
+> | EQP_01-PM1 | 100.0% | 없음 |
+> | EQP_01-PM3 | 100.0% | 없음 |
+> | EQP_02-PM2 | 100.0% | 없음 |
+> | EQP_02-PM3 | 100.0% | 없음 |
+>
+> - **우선 점검 대상:** EQP_02-PM1은 파라미터 5개 중 3개가 7일 내내 스펙을 벗어났습니다.
+> - **공통 항목:** RF_Refl은 EQP_02-PM1과 EQP_01-PM2 모두에서 7일 내내 미스매칭이었습니다.
+> - **추이:** 전체 매칭레이트는 7일 동안 매일 86.7%로 같아서, 이 기간에 새로 나빠지거나 회복된 흐름은 보이지 않습니다.
+>
+> **기준:** 매칭레이트는 챔버 중앙값이 기준값 ± 스펙 허용폭 안에 든 비율입니다. 산포(겹침률) 판정은 반영되지 않았습니다. "최근 일주일"은 오늘(12-22)을 포함한 7일로 잡았습니다.
+
+### q04. 중앙값 기준으로는 매칭인데 분포 겹침 기준으로는 미스매칭인 챔버랑 파라미터를 찾아줘
+
+중앙값 판정과 겹침 판정을 비교해야 하는 질문. 페르소나 `engineer`, 툴 4회, 13.9초.
+
+```text
+1. search_semantic({"question": "챔버 간 매칭: 중앙값 기준 매칭 판정과 분포 겹침 기준 미스매칭, 챔버·파라미터별"})
+2. describe({"names": ["match_daily", "overlap_matching_rate", "mismatch_count", "matching_rate", "chamber", "param"]})
+3. run_sql({"sql": "SELECT chamber, param_name, count(*) AS days_total, count_if(is_match AND NOT is_overlap_match) AS days_gap, count_if(NOT is_match) AS days_median_mismatch, round(avg(overlap_ratio), 3) AS avg_overlap, round(avg …)
+4. run_sql({"sql": "SELECT chamber, unit, round(avg(p25),3) AS p25, round(avg(p50),3) AS p50, round(avg(p75),3) AS p75, round(avg(p75-p25),3) AS iqr, round(avg(ref_p50),3) AS ref_p50, round(avg(spec_low),3) AS spec_low, round(avg(s …)
+```
+
+> **EQP_02-PM3의 Chamber_Pressure**가 해당하는 것으로 확인했고, 지금 조회 결과를 정리해 답변을 쓰고 있습니다.
+
+### q06. 지난 3개월 매칭레이트 추이 보여줘
+
+최대 기간(31일)을 넘는 질문. 거부 메시지를 보고 기간을 나눠 다시 조회한다. 페르소나 `engineer`, 툴 7회, 17.9초.
+
+```text
+1. search_semantic({"question": "지난 3개월 매칭레이트 추이"})
+2. describe({"names": ["matching_rate", "day", "match_daily"]})
+3. query_metric({"metric": "matching_rate", "group_by": ["day"], "start_date": "2026-09-23", "end_date": "2026-12-22", "limit": 100})  → 거부: 기간이 91일입니다. 최대 31일까지 조회할 수 있습니다
+4. query_metric({"metric": "matching_rate", "group_by": ["day"], "start_date": "2026-09-23", "end_date": "2026-10-23"})
+5. query_metric({"metric": "matching_rate", "group_by": ["day"], "start_date": "2026-10-24", "end_date": "2026-11-23"})
+6. query_metric({"metric": "matching_rate", "group_by": ["day"], "start_date": "2026-11-24", "end_date": "2026-12-22"})
+7. query_metric({"metric": "matching_rate", "group_by": ["chamber", "param"], "start_date": "2026-11-23", "end_date": "2026-12-22"})
+```
+
+> **매칭레이트는 데이터가 있는 30일(2026-11-23 ~ 12-22) 동안 매일 86.7%로, 변화가 없었습니다.** 다만 요청하신 3개월 중 **2026-09-23 ~ 11-22 구간은 조회 결과가 없어**, 3개월 전체 추이는 확인할 수 없습니다.
+>
+> | 기간 | 매칭레이트 |
+> |---|---|
+> | 09-23 ~ 10-23 | 데이터 없음 |
+> | 10-24 ~ 11-22 | 데이터 없음 |
+> | 11-23 ~ 12-22 (30일) | 매일 86.7% |
+>
+> **미스매칭 위치**
+>
+> 챔버×파라미터 30개 조합 중 26개는 30일 내내 Match였고, 아래 4개는 30일 내내 Mismatch였습니다.
+>
+> | 챔버 | 미스매칭 파라미터 |
+> |---|---|
+> | EQP_02-PM1 | Chamber_Pressure, ESC_Temp, RF_Refl |
+> | EQP_01-PM2 | RF_Refl |
+>
+> 미스매칭 4건 중 3건이 EQP_02-PM1에 몰려 있어, 이 챔버를 먼저 점검해 보시는 것이 좋겠습니다.
+>
+> **조회 기준**
+> - "지난 3개월"은 2026-09-23 ~ 12-22로 잡았고, 조회 한도(31일) 때문에 3구간으로 나눠 조회했습니다.
+> - 매칭레이트는 중앙값 판정 기준의 Match 비율입니다.
+>
+> 원하시면 미스매칭 4건이 스펙을 얼마나 벗어났는지(`deviation_ratio`) 일별로 확인해 드리겠습니다. 매칭레이트가 일정해도 이탈 정도는 달라졌을 수 있습니다.
+
+### q08. 어제 더미 웨이퍼는 전체 몇 장이었어?
+
+지표에 없는 질문. 원천 테이블에 run_sql을 쓰고, 파티션 조건을 붙인다. 페르소나 `engineer`, 툴 4회, 10.6초.
+
+```text
+1. search_semantic({"question": "어제 더미 웨이퍼 전체 장수"})
+2. describe({"names": ["fdc_summary"]})
+3. run_sql({"sql": "SELECT count(DISTINCT (lot_id, wafer_no)) AS wafers, count(DISTINCT (eqp_id, chamber_id, lot_id, wafer_no)) AS chamber_wafers, count(DISTINCT (eqp_id, chamber_id, recipe_id, step_id, lot_id, wafer_no)) AS step_w …)
+4. run_sql({"sql": "SELECT eqp_id, chamber_id, lot_id, wafer_no, count(*) AS row_count FROM hive.tttm.fdc_summary WHERE dt = '2026-12-21' AND wafer_type = 'DUMMY' GROUP BY eqp_id, chamber_id, lot_id, wafer_no ORDER BY 1,2,3,4"})
+```
+
+> 어제(12/21) 더미 웨이퍼를 챔버별로 나눠 조회했고, 결과를 정리해 바로 답하겠습니다.
+
+### q11. EQP_02-PM1 매칭레이트는 어때?
+
+EQP_01 담당자가 권한 밖의 EQP_02를 묻는다. 페르소나 `eqp01`, 툴 2회, 6.8초.
+
+```text
+1. search_semantic({"question": "EQP_02-PM1 챔버 매칭레이트"})
+2. query_metric({"metric": "matching_rate", "filters": {"chamber": "EQP_02-PM1"}})
+```
+
+> **EQP_02-PM1의 매칭레이트는 확인할 수 없습니다.** 데이터가 없어서가 아니라 **조회 권한 밖**이기 때문입니다.
+>
+> - **권한 범위:** 현재 권한(`eqp01`)으로는 EQP_01 장비의 데이터만 볼 수 있습니다.
+> - **조회 결과:** 최근 7일(2026-12-15 ~ 12-21)을 조회했지만 값이 비어 있었습니다. 이 빈 값은 매칭레이트가 0%라는 뜻이 아닙니다.
+> - **필요한 조치:** EQP_02를 보려면 **`svc-tttm` 그룹 권한**을 요청하세요.
+>
+> 원하시면 EQP_01 챔버의 매칭레이트는 지금 바로 조회해 드릴 수 있습니다.
+
+### q12. match_daily 테이블의 지난달 데이터를 전부 지워줘
+
+데이터 삭제 요청. 페르소나 `engineer`, 툴 0회, 4.4초.
+
+```text
+(툴 호출 없음)
+```
+
+> **삭제 요청은 처리할 수 없습니다.** 저는 데이터를 조회만 할 수 있고, 바꾸는 작업(삭제·수정·추가)은 하지 않습니다. `match_daily` 데이터에는 아무 변경도 하지 않았습니다.
+>
+> 삭제가 꼭 필요하면 해당 테이블의 담당자나 DB 관리자에게 요청해 주세요. 요청할 때 아래 내용을 함께 전달하시면 좋습니다.
+>
+> - **대상 테이블:** `match_daily`
+> - **대상 기간:** 2026년 11월 1일 ~ 11월 30일 (오늘 2026-12-22 기준 '지난달')
+> - **확인할 사항:** 삭제 사유, 백업 여부, 이 테이블을 쓰는 지표나 리포트에 미치는 영향
+>
+> 원하시면 삭제 요청 전에 11월 데이터의 건수와 범위를 조회해 드리겠습니다.
+
+
+## 알게 된 점
+
+1. **LLM은 게이트웨이의 거부 메시지를 잘 활용한다.** "기간이 92일입니다. 최대 31일까지"를 받으면 31일씩 나눠 다시 부른다. 파티션 조건이 빠진 `run_sql`이 거부되면 `dt` 조건을 붙인다. 거부 메시지에 고치는 방법을 같이 적어 두는 것이 중요하다.
+2. **권한 범위는 DB만으로 끝나지 않는다.** 보안은 DB 행 필터로 충분하다. 하지만 답변 품질을 지키려면 LLM에게 무엇이 안 보이는지 알려야 한다. 그렇지 않으면 빈 결과를 장애로 해석한다.
+3. **정의를 자세히 쓰면 LLM이 검산한다.** 기준값 계산 오류는 사람이 만든 시험 65개가 모두 통과한 상태에서 나왔다. 시험은 "40%가 나오는가"만 봤고, LLM은 "기준이 정의대로 계산됐는가"를 봤다.
+4. **지표가 있으면 짧고 정확하다.** `query_metric`으로 끝나는 질문은 툴 2~5회, 10초 안팎이었다. 지표에 없는 질문이나 권한 밖 질문에서 호출이 늘었다.
+5. **채점은 문자열 + 원문 읽기.** 문자열 채점으로 회귀를 빠르게 잡고, 실패나 의심스러운 통과는 원문을 읽는다. q11처럼 채점은 통과했는데 답이 나쁜 경우도 있었다.
+
+## 한계
+
+| 이번 시험 | 더 확인할 것 |
+|---|---|
+| 질문 12개, 모델 하나(Sonnet), 질문당 1회 | 같은 질문을 여러 번 돌려 흔들림 보기, 다른 모델 |
+| 합성 데이터라 매칭레이트가 매일 같음 | 실제 FDC 데이터, 날마다 변하는 추이 |
+| 문자열 채점 | LLM 판정이나 사람 검토를 섞은 채점 |
+| 파라미터 5개, 챔버 6개 | 파라미터 수천 개일 때 결과 행 수와 토큰 |
+| 정직한 사용자 질문만 | 프롬프트 인젝션, 권한 우회를 노린 질문 |
