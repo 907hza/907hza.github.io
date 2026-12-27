@@ -117,6 +117,39 @@ Trino용으로는 두 가지를 봤다. 처음 조사한 `tuannvm/mcp-trino`는 
 
 이후 버전에 `explain_query`, 접속 프로필, `TRINO_ALLOWED_SCHEMAS`, OAuth 제공자(Okta, Google, Azure AD), `TRINO_ENABLE_IMPERSONATION`(로그인한 사용자 권한으로 실행)이 들어갔다고 미러 README에 나온다. 원본 저장소가 없어서 소스로는 확인하지 못했다.
 
+**사용 방법**
+
+원본 저장소가 없어서 README의 설치 스크립트와 Homebrew tap은 동작을 장담할 수 없다. Go 프록시에 남은 소스로 빌드한다.
+
+```bash
+# 1. 빌드 (Go 1.24+)
+curl -sL -o mcp-trino.zip https://proxy.golang.org/github.com/tuannvm/mcp-trino/@v/v1.5.0.zip
+unzip -q mcp-trino.zip && cd github.com/tuannvm/mcp-trino@v1.5.0
+go build -o mcp-trino ./cmd
+
+# 2. Claude Code에 로컬(stdio)로 연결
+claude mcp add trino \
+  -e TRINO_HOST=trino.example.com -e TRINO_PORT=443 \
+  -e TRINO_USER=svc_readonly -e TRINO_PASSWORD=... \
+  -e TRINO_CATALOG=hive -e TRINO_SCHEMA=default \
+  -e TRINO_SSL_INSECURE=false \
+  -- /path/to/mcp-trino
+```
+
+여러 사람이 함께 쓰는 원격 서버로 띄우려면 HTTP 전송과 JWT 인증을 켠다.
+
+```bash
+export MCP_TRANSPORT=http MCP_PORT=8443
+export TRINO_OAUTH_ENABLED=true JWT_SECRET=...       # HS256 서명 키
+export HTTPS_CERT_FILE=/etc/ssl/mcp.pem HTTPS_KEY_FILE=/etc/ssl/mcp.key
+export TRINO_HOST=trino.example.com TRINO_USER=svc_readonly TRINO_PASSWORD=...
+./mcp-trino                                          # https://<host>:8443/mcp
+
+# 클라이언트
+claude mcp add --transport http trino https://mcp.example.com:8443/mcp \
+  --header "Authorization: Bearer <JWT>"
+```
+
 ### 3-2. txn2/mcp-trino (v1.9.0)
 
 [txn2/mcp-trino](https://github.com/txn2/mcp-trino)
@@ -172,6 +205,44 @@ extensions:
 - 읽기 전용 확장은 문장 시작이 INSERT, UPDATE, DELETE, DROP, CREATE, ALTER, TRUNCATE, GRANT, REVOKE, MERGE인지 정규식으로 본다. `WITH ... INSERT`나 앞에 주석이 붙은 문장은 못 거를 수 있다. Trino 접근 제어로 계정을 읽기 전용으로 만드는 것이 먼저다.
 - 파티션 조건이나 스캔량을 판단하는 검사는 없다. `trino_explain(type=io)` 결과를 보고 판단하는 로직은 따로 만들어야 한다. `QueryInterceptor`나 미들웨어 자리에 넣을 수 있다.
 - 접속 계정은 서버 설정 하나다. 사용자별 권한은 미들웨어에서 직접 구현해야 한다.
+
+**사용 방법**
+
+```bash
+# 1. 설치 (하나만 고르면 됨)
+brew install txn2/tap/mcp-trino
+go install github.com/txn2/mcp-trino/cmd/mcp-trino@latest
+docker pull ghcr.io/txn2/mcp-trino:latest
+
+# 2. Claude Code에 연결 (stdio)
+claude mcp add trino \
+  -e TRINO_HOST=trino.example.com \
+  -e TRINO_USER=svc_readonly -e TRINO_PASSWORD=... \
+  -e TRINO_CATALOG=hive -e TRINO_SCHEMA=default \
+  -e MCP_TRINO_EXT_READONLY=true \
+  -e MCP_TRINO_EXT_QUERYLOG=true \
+  -- mcp-trino
+
+# 3. 클러스터 추가 (운영·스테이징). 툴 호출 때 connection="staging"으로 고름
+#    -e TRINO_ADDITIONAL_SERVERS='{"staging":{"host":"trino.stg.example.com"}}'
+```
+
+Claude Desktop은 릴리스의 `.mcpb` 번들을 더블클릭해 설치하거나, `claude_desktop_config.json`의 `mcpServers`에 `command`와 `env`를 적는다.
+
+- 단독 실행 바이너리는 **stdio 전송만** 지원한다(`cmd/mcp-trino/main.go`). 사용자 PC에서 각자 띄우는 방식이다.
+- 여러 사람이 쓰는 HTTP 서버로 만들려면 Go 라이브러리로 가져와 직접 서버를 만들어야 한다. 인증, 파티션 검사 같은 로직도 이때 미들웨어·인터셉터로 넣는다. 같은 회사가 만든 `mcp-data-platform`도 있다.
+
+```go
+// 라이브러리로 쓰는 예: 읽기 전용 + 파티션 검사 인터셉터
+toolkit := tools.NewToolkit(trinoClient, toolsCfg,
+    tools.WithQueryInterceptor(extensions.NewReadOnlyInterceptor()),
+    tools.WithQueryInterceptor(myPartitionGuard), // 직접 구현: EXPLAIN (TYPE IO)로 판단
+    tools.WithMiddleware(myAuthMiddleware),       // 직접 구현: 토큰 → 사용자·그룹
+)
+toolkit.RegisterAll(mcpServer)
+```
+
+`myPartitionGuard`, `myAuthMiddleware`는 직접 만드는 부분이다. `RegisterAll` 대신 `toolkit.Register(server, tools.ToolQuery, tools.ToolExplain, ...)`로 필요한 툴만 노출할 수 있다. 예를 들어 `trino_execute`를 아예 빼는 식이다. 서버를 HTTP로 띄우는 것과 토큰 검증도 직접 붙인다.
 
 ## 4. Oracle MCP
 
@@ -237,6 +308,92 @@ YAML에 SQL을 적으면 새 MCP 툴이 된다. 기본 제공 툴은 4개 toolse
 - `explain-plan`은 계획을 보여주기만 한다. 풀스캔이나 파티션 범위로 막는 판단은 없다.
 - 직접 편집한 YAML 툴에는 `edit-tools` 정책이 적용되지 않는다. YAML 파일 자체를 리뷰해야 한다.
 
+**사용 방법**
+
+```bash
+# 1. 빌드 (JDK 17+, Maven 3.9+)
+git clone https://github.com/oracle/mcp.git
+cd mcp/src/oracle-db-mcp-java-toolkit
+mvn clean package          # target/oracle-db-mcp-toolkit-1.0.0.jar
+
+# 2. Claude Code에 연결 (stdio). 툴은 꼭 좁혀서 켠다
+claude mcp add oracle -- java \
+  -Ddb.url=jdbc:oracle:thin:@db.example.com:1521/ORCLPDB1 \
+  -Ddb.user=svc_readonly -Ddb.password=... \
+  -Dtools=read-query,explain-plan,table \
+  -DconfigFile=/path/to/config.yaml \
+  -jar /path/to/oracle-db-mcp-toolkit-1.0.0.jar
+```
+
+`-Dtools`에 쓸 수 있는 값: toolset 이름(`database-operator`, `log-analyzer`, `rag`, `mcp-admin`), 툴 이름(`read-query` 등), `*`(관리 툴 뺀 전부, 생략 시 기본값)
+
+**커스텀 툴 (`config.yaml`)**
+
+```yaml
+dataSources:
+  prod-db:
+    url: jdbc:oracle:thin:@db.example.com:1521/ORCLPDB1
+    user: ${DB_USER}
+    password: ${DB_PASSWORD}
+tools:
+  settlements-by-month:
+    dataSource: prod-db
+    description: 월별 가맹점 정산액. 파티션 키 settle_date 범위를 반드시 씀
+    parameters:
+      - { name: startDate, type: string, description: 시작일 YYYY-MM-DD, required: true }
+      - { name: endDate,   type: string, description: 종료일(미포함) YYYY-MM-DD, required: true }
+    statement: >
+      SELECT merchant_id, SUM(amount) AS amount
+      FROM settle.settlements
+      WHERE settle_date >= TO_DATE(:startDate, 'YYYY-MM-DD')
+        AND settle_date <  TO_DATE(:endDate, 'YYYY-MM-DD')
+      GROUP BY merchant_id
+```
+
+SQL을 사람이 써 두고 LLM은 파라미터만 채운다. 그래서 파티션 조건을 강제할 수 있다. 질문 범위가 정해진 업무에 맞는 방식이다.
+
+**원격 HTTP 서버로 띄우기**
+
+```bash
+java \
+  -DruntimeConfigFile=/etc/mcp/runtime-config.yaml \
+  -DconfigFile=/etc/mcp/config.yaml \
+  -Dtools=read-query,explain-plan \
+  -jar oracle-db-mcp-toolkit-1.0.0.jar      # https://<host>:45450/mcp
+```
+
+```yaml
+# runtime-config.yaml
+network:
+  transport: "http"
+  https:
+    port: "45450"
+    certificatePath: "/run/secrets/server.p12"   # PKCS12만
+    certificatePassword: "${CERTIFICATE_PASSWORD}"
+database:
+  url: "jdbc:oracle:thin:@//db.example.com:1521/ORCLPDB1"
+  user: "${DB_USER}"
+  password: "${DB_PASSWORD}"
+userAuth:
+  enabled: "true"
+```
+
+- HTTP 모드는 인증 없이는 뜨지 않는다. 운영에서는 OAuth2(`auth.userTokenValidation.mode=jwt`와 `jwksUri`, `issuer`, `audience`, 또는 introspection)를 쓴다.
+- 개발용으로만 `-Dauth.enabled=true`를 쓴다. 토큰 하나를 만들어 로그에 찍거나 `ORACLE_DB_TOOLKIT_AUTH_TOKEN` 값을 쓴다.
+- 사용자별 DB 권한이 필요하면 `-Ddeepsec.enabled=true`와 `deepsec.databaseToken.*`를 설정한다. DB 쪽 Deep Data Security 구성도 필요하다.
+
+| 주요 속성 | 의미 |
+|---|---|
+| `db.url`, `db.user`, `db.password` | 기본 DB 접속 |
+| `tools` | 켤 툴 또는 toolset |
+| `configFile` | 데이터소스와 커스텀 툴 YAML. 바뀌면 다시 읽음 |
+| `runtimeConfigFile` | `-D` 속성을 대신하는 배포 설정 YAML |
+| `transport`, `https.port`, `certificatePath`, `certificatePassword` | HTTP와 TLS |
+| `auth.*`, `oauth.scopeClaimPath` | OAuth2 토큰 검증 |
+| `toolAuthorization.*` | 관리 툴의 스코프 요구 여부 |
+| `deepsec.*` | 사용자별 DB 권한 |
+| `db.transactionIdleTimeoutSeconds`, `db.transactionMaxLifetimeSeconds`, `db.maxTransactionsPerUser` | 트랜잭션 보호 |
+
 ### 4-2. SQLcl MCP Server (Oracle 정식 지원)
 
 SQLcl(`sql -mcp`)을 MCP 서버로 띄운다. 툴이 적은 대신 운영 기능이 있다. ([Oracle 문서](https://docs.oracle.com/en/database/oracle/sql-developer-vscode/25.3/sqdnx/sqlcl-mcp-server-tools.html))
@@ -255,6 +412,26 @@ SQLcl(`sql -mcp`)을 MCP 서버로 띄운다. 툴이 적은 대신 운영 기능
 - **감사 로그:** 접속한 스키마에 `DBTOOLS$MCP_LOG` 테이블을 만들고, 요청과 실행 SQL, 클라이언트, 모델을 남긴다. 주기적으로 지워야 한다. ([문서](https://docs.oracle.com/en/database/oracle/sql-developer-command-line/25.3/sqcug/monitoring-sqlcl-mcp-server.html))
 - **세션 표시:** `V$SESSION.MODULE`에 MCP 클라이언트, `ACTION`에 LLM 이름이 들어간다. LLM이 만든 쿼리에는 `/* LLM in use ... */` 주석이 붙어 DB 쪽에서 구분할 수 있다.
 - **접속 정보:** 비밀번호를 MCP 설정에 두지 않고 SQLcl에 저장한 접속을 쓴다.
+
+**사용 방법**
+
+```bash
+# 1. SQLcl 25.2 이상을 Oracle 사이트에서 받아 압축 해제. Java 17+ 필요
+
+# 2. 접속 정보를 SQLcl에 저장 (비밀번호는 SQLcl 저장소에 들어감)
+sql /nolog
+SQL> conn -save settle_ro -savepwd svc_readonly/password@db.example.com:1521/ORCLPDB1
+SQL> exit
+
+# 3. Claude Code에 연결
+claude mcp add sqlcl -- /path/to/sqlcl/bin/sql -mcp
+```
+
+LLM에게는 "settle_ro 접속으로 연결해서 …"처럼 요청한다. LLM이 `list-connections` → `connect` → `run-sql` 순서로 쓴다.
+
+- 제한 수준을 바꾸려면 `sql -R 1 -mcp`처럼 준다. `-R`과 숫자는 따로 띄어 쓴다. 기본은 가장 엄격한 수준이다.
+- 감사 테이블 `DBTOOLS$MCP_LOG`는 접속한 스키마에 생긴다. 읽기 전용 계정이면 만들 권한을 줄지 정해야 한다.
+- 자기 PC에서 각자 띄우는 방식(stdio)이다. 여러 사람이 쓰는 원격 서버 기능은 문서에 없다.
 
 ## 5. 조회 외 기능 비교
 
